@@ -4,22 +4,22 @@
   <p>一个完全本地运行的 macOS 菜单栏休息助手。</p>
 </div>
 
-RestPilot 通过眼睛休息和站立休息帮你建立更健康的工作节奏。它不需要账号、网络或云服务，所有设置和运行状态都保存在本机。
+RestPilot 通过眼睛休息、站立休息和喝水提醒帮你建立更健康的工作节奏。它不需要账号、网络或云服务，所有设置和运行状态都保存在本机。
 
 ## 主要功能
 
-- 眼睛休息与站立休息组合计划
-- 菜单栏倒计时、暂停、重置和手动休息
-- 自动休息可延后 5 分钟；跳过的休息按时长累计为当天欠账，欠账多时下一次休息适度延长、跳过需稍等
-- 多显示器全屏休息提示与柔和淡入淡出
+- 眼睛休息与站立休息组合计划，支持多显示器全屏提示与柔和淡入淡出
+- 独立喝水提醒：可自定义每日饮水总量（ml）与常用水杯，临近护眼/站立休息时自动顺路合并提示，避免连环打断；菜单栏支持一键选杯或临时输入任意毫升，达成每日目标后当天静默
+- 菜单栏倒计时、暂停、重置和手动开始休息/喝水
+- 自动休息可延后；跳过的护眼与站立休息按时长累计为当天欠账，欠账多时下一次休息适度延长、跳过需稍等
 - 可编辑提示文字、导入图片并选择内置背景
-- 锁屏、睡眠和长时间无操作时自动暂停
-- 浅色与深色外观，跟随 macOS 系统强调色
+- 锁屏、睡眠和长时间无操作时自动暂停（休息与喝水同步暂停）
+- 浅色与深色暖纸外观，清晰区分护眼、站立与饮水语义色
 - 可选开机启动和休息结束提示音
 
 ## 安装
 
-从 [GitHub Releases](https://github.com/nidhogg1024/RestPilot/releases/latest) 下载 Universal DMG 或 App ZIP。安装包同时支持 Apple Silicon 与 Intel Mac。
+从 [GitHub Releases](https://github.com/Oarlight/RestPilot/releases/latest) 下载 Universal DMG 或 App ZIP。安装包同时支持 Apple Silicon 与 Intel Mac。
 
 打开 DMG 后将 RestPilot 拖入“应用程序”文件夹；使用 ZIP 时，解压后移动 `RestPilot.app` 即可。
 
@@ -51,10 +51,10 @@ zsh scripts/build-icon.sh
 生成 Universal Release 安装包：
 
 ```bash
-zsh scripts/package-release.sh v0.3.0
+zsh scripts/package-release.sh v0.1.0
 ```
 
-产物包含 DMG、App ZIP 和 `SHA256SUMS.txt`，输出到 `outputs/release/v0.3.0/`。
+产物包含 DMG、App ZIP 和 `SHA256SUMS.txt`，输出到 `outputs/release/v0.1.0/`。
 
 ## 持续集成与发布
 
@@ -65,11 +65,11 @@ zsh scripts/package-release.sh v0.3.0
 发布新版本的步骤：
 
 1. 修改 `Resources/Info.plist` 里的 `CFBundleShortVersionString` 和 `CFBundleVersion` 并提交。
-2. 打同名标签并推送，例如版本号是 `0.3.0` 时：
+2. 打同名标签并推送，例如版本号是 `0.1.0` 时：
 
 ```bash
-git tag v0.3.0
-git push origin v0.3.0
+git tag v0.1.0
+git push origin v0.1.0
 ```
 
 标签与 `Info.plist` 版本号不一致时，打包会直接失败。
