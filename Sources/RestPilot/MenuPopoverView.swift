@@ -6,26 +6,37 @@ struct MenuPopoverView: View {
     let settings: AppSettings
     let openSettings: () -> Void
     @State private var now = Date()
+    @State private var showingCustomAmount = false
+    @State private var customAmountText = ""
 
     var body: some View {
         let state = engine.viewState(now: now)
         let summary = engine.todaySummary(now: now)
         let debt = engine.restDebt(now: now)
+        let habits = engine.habitViewStates(now: now).filter(\.config.enabled)
+
         VStack(spacing: 10) {
-            SoftCard(padding: 16, cornerRadius: 16) {
-                VStack(alignment: .leading, spacing: 14) {
+            SoftCard(padding: 15, cornerRadius: 16) {
+                VStack(alignment: .leading, spacing: 12) {
                     statusRow(state)
                     timerRow(state)
                     progressBar(state)
                     activitySummaryRow(summary, debt: debt)
                 }
             }
-            if settings.eyeEnabled || settings.standEnabled {
-                quickBreakRow
+
+            if let primaryHabit = habits.first {
+                habitProgressCard(primaryHabit)
+            }
+
+            if settings.hasAnyPlan {
+                quickBreakRow(habits: habits)
             } else {
                 noPlanHint
             }
+
             Spacer(minLength: 0)
+
             footerRow(state)
         }
         .padding(.horizontal, 12)
@@ -38,24 +49,25 @@ struct MenuPopoverView: View {
     }
 
     private func statusRow(_ state: ScheduleViewState) -> some View {
-        HStack(spacing: 6) {
-            Circle()
-                .fill(statusColor(state))
-                .frame(width: 6, height: 6)
-            Text(statusLabel(state))
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(RestPilotTheme.inkSecondary)
+        HStack(spacing: 8) {
+            StatusPill(title: statusLabel(state), tint: statusColor(state))
             Spacer()
+            if let cadenceTag = cadenceTag(state) {
+                Text(cadenceTag)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(RestPilotTheme.inkTertiary)
+                    .lineLimit(1)
+            }
         }
     }
 
     private func timerRow(_ state: ScheduleViewState) -> some View {
         HStack(alignment: .center, spacing: 12) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(state.isStopped ? "--:--" : formattedCountdown(state.remaining))
-                    .font(.system(size: 42, weight: .semibold, design: .rounded))
+            VStack(alignment: .leading, spacing: 3) {
+                Text(timerDisplayText(state))
+                    .font(.system(size: 40, weight: .semibold, design: .rounded))
                     .monospacedDigit()
-                    .tracking(-0.6)
+                    .tracking(-0.8)
                     .foregroundStyle(RestPilotTheme.ink)
                 Text(contextLine(state))
                     .font(.system(size: 12))
@@ -67,12 +79,16 @@ struct MenuPopoverView: View {
 
             Button {
                 engine.toggleManualPause()
+                now = Date()
             } label: {
                 Image(systemName: primaryActionIcon(state))
                     .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(RestPilotTheme.active)
+                    .foregroundStyle(primaryActionColor(state))
                     .frame(width: 44, height: 44)
-                    .background(RestPilotTheme.activeSurface, in: Circle())
+                    .background(primaryActionSurface(state), in: Circle())
+                    .overlay(
+                        Circle().stroke(primaryActionColor(state).opacity(0.18), lineWidth: 1)
+                    )
                     .contentShape(Circle())
             }
             .buttonStyle(SoftPressStyle())
@@ -91,49 +107,305 @@ struct MenuPopoverView: View {
                     .opacity(progress(state) > 0 ? 1 : 0)
             }
         }
-        .frame(height: 4)
+        .frame(height: 5)
         .animation(.easeOut(duration: 0.3), value: progress(state))
     }
 
     private func activitySummaryRow(_ summary: BreakSummary, debt: TimeInterval) -> some View {
-        HStack(spacing: 0) {
-            Text("今日完成 \(summary.completed)")
-            Spacer(minLength: 8)
-            Text("跳过 \(summary.skipped)")
-            Spacer(minLength: 8)
+        HStack(spacing: 6) {
+            metricChip("完成", value: "\(summary.completed)")
+            metricChip("跳过", value: "\(summary.skipped)")
             if debt > 0 {
-                Text("还欠 \(formattedRestDebt(debt))")
-                    .fontWeight(.medium)
-                    .foregroundStyle(RestPilotTheme.active)
+                metricChip("还欠", value: formattedRestDebt(debt), tint: RestPilotTheme.active)
             } else {
-                Text("延后 \(summary.snoozed)")
+                metricChip("延后", value: "\(summary.snoozed)")
             }
         }
-        .font(.system(size: 11.5))
-        .monospacedDigit()
-        .foregroundStyle(RestPilotTheme.inkSecondary)
-        .lineLimit(1)
     }
 
-    private var quickBreakRow: some View {
-        HStack(spacing: 8) {
+    private func metricChip(_ label: String, value: String, tint: Color? = nil) -> some View {
+        HStack(spacing: 4) {
+            Text(label)
+                .foregroundStyle(RestPilotTheme.inkTertiary)
+            Text(value)
+                .fontWeight(.semibold)
+                .foregroundStyle(tint ?? RestPilotTheme.inkSecondary)
+        }
+        .font(.system(size: 11))
+        .monospacedDigit()
+        .lineLimit(1)
+        .frame(maxWidth: .infinity)
+        .frame(height: 24)
+        .background(
+            tint != nil ? RestPilotTheme.activeSurface : RestPilotTheme.fill,
+            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+        )
+    }
+
+    private func habitProgressCard(_ habit: HabitViewState) -> some View {
+        let presets = habit.config.resolvedPresets
+        let maxAmount = Double(presets.map(\.amount).max() ?? max(1, habit.config.defaultAmount))
+        let defaultID = habit.config.defaultPreset.id
+
+        return SoftCard(padding: 12, cornerRadius: 15) {
+            VStack(alignment: .leading, spacing: 9) {
+                HStack(spacing: 10) {
+                    IconBadge(
+                        systemImage: habit.config.icon,
+                        tint: RestPilotTheme.water,
+                        surface: RestPilotTheme.waterSurface,
+                        size: 30,
+                        iconSize: 13.5
+                    )
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 5) {
+                            Text("今日饮水")
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundStyle(RestPilotTheme.ink)
+                            Text(habitTotalText(habit))
+                                .font(.system(size: 12, weight: .semibold, design: .rounded))
+                                .monospacedDigit()
+                                .foregroundStyle(RestPilotTheme.water)
+                        }
+                        Text(habitSubtitle(habit))
+                            .font(.system(size: 11))
+                            .foregroundStyle(RestPilotTheme.inkSecondary)
+                            .lineLimit(1)
+                    }
+
+                    Spacer(minLength: 4)
+
+                    HStack(spacing: 5) {
+                        if let lastAmount = habit.lastTodayAmount {
+                            Button {
+                                engine.undoLastHabitCompletion(habit.config.id)
+                                now = Date()
+                            } label: {
+                                Image(systemName: "arrow.uturn.backward")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(RestPilotTheme.inkSecondary)
+                                    .frame(width: 24, height: 24)
+                                    .background(RestPilotTheme.fill, in: Circle())
+                                    .contentShape(Circle())
+                            }
+                            .buttonStyle(SoftPressStyle())
+                            .help("撤销上次 +\(lastAmount) \(habit.config.unit)")
+                            .accessibilityLabel("撤销上次饮水记录")
+                        }
+
+                        Button {
+                            withAnimation(.easeOut(duration: 0.16)) {
+                                showingCustomAmount.toggle()
+                                if showingCustomAmount && customAmountText.isEmpty {
+                                    customAmountText = "\(habit.config.defaultAmount)"
+                                }
+                            }
+                        } label: {
+                            Image(systemName: showingCustomAmount ? "xmark" : "plus")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(showingCustomAmount ? RestPilotTheme.inkSecondary : RestPilotTheme.water)
+                                .frame(width: 24, height: 24)
+                                .background(
+                                    showingCustomAmount ? RestPilotTheme.fill : RestPilotTheme.waterSurface,
+                                    in: Circle()
+                                )
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(SoftPressStyle())
+                        .help(showingCustomAmount ? "收起自定义输入" : "输入任意饮水量")
+                        .accessibilityLabel(showingCustomAmount ? "收起自定义输入" : "自定义饮水量")
+                    }
+                }
+
+                if habit.config.dailyGoal > 0 {
+                    HydrationProgressTrack(
+                        current: habit.todayTotal,
+                        goal: habit.config.dailyGoal,
+                        tint: RestPilotTheme.water,
+                        track: RestPilotTheme.fill,
+                        height: 5.5
+                    )
+                }
+
+                if showingCustomAmount {
+                    customAmountInputRow(habit)
+                } else if presets.count <= 3 {
+                    HStack(spacing: 6) {
+                        ForEach(presets) { preset in
+                            cupButton(
+                                preset: preset,
+                                unit: habit.config.unit,
+                                isDefault: preset.id == defaultID,
+                                fillRatio: Double(preset.amount) / max(1, maxAmount),
+                                fillsWidth: true
+                            ) {
+                                engine.recordHabitCompletion(habit.config.id, amount: preset.amount)
+                                now = Date()
+                            }
+                        }
+                    }
+                } else {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(presets) { preset in
+                                cupButton(
+                                    preset: preset,
+                                    unit: habit.config.unit,
+                                    isDefault: preset.id == defaultID,
+                                    fillRatio: Double(preset.amount) / max(1, maxAmount),
+                                    fillsWidth: false
+                                ) {
+                                    engine.recordHabitCompletion(habit.config.id, amount: preset.amount)
+                                    now = Date()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func cupButton(
+        preset: HabitMeasurePreset,
+        unit: String,
+        isDefault: Bool,
+        fillRatio: Double,
+        fillsWidth: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        let label = preset.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return Button(action: action) {
+            HStack(spacing: 6) {
+                WaterCupGlyph(
+                    fillFraction: fillRatio,
+                    tint: RestPilotTheme.water,
+                    stroke: isDefault ? RestPilotTheme.water : RestPilotTheme.inkTertiary,
+                    width: 12,
+                    height: 15
+                )
+                VStack(alignment: .leading, spacing: 0.5) {
+                    if !label.isEmpty {
+                        Text(label)
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(isDefault ? RestPilotTheme.water.opacity(0.85) : RestPilotTheme.inkSecondary)
+                            .lineLimit(1)
+                    }
+                    Text("\(preset.amount) \(unit)")
+                        .font(.system(size: 11, weight: isDefault ? .semibold : .medium, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(isDefault ? RestPilotTheme.water : RestPilotTheme.ink)
+                        .lineLimit(1)
+                }
+            }
+            .padding(.horizontal, 8)
+            .frame(maxWidth: fillsWidth ? .infinity : nil)
+            .frame(height: 36)
+            .background(
+                isDefault ? RestPilotTheme.waterSurface : RestPilotTheme.fill,
+                in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .stroke(isDefault ? RestPilotTheme.water.opacity(0.28) : .clear, lineWidth: 1)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(SoftPressStyle())
+        .help("记录「\(label.isEmpty ? "水杯" : label)」+\(preset.amount) \(unit) 并重置倒计时")
+        .accessibilityLabel("\(label) \(preset.amount) \(unit)")
+    }
+
+    private func customAmountInputRow(_ habit: HabitViewState) -> some View {
+        let parsed = Int(customAmountText.trimmingCharacters(in: .whitespaces)) ?? 0
+        let valid = parsed >= 10 && parsed <= 3000
+        return HStack(spacing: 6) {
+            HStack(spacing: 4) {
+                TextField("输入毫升", text: $customAmountText)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12.5, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(RestPilotTheme.ink)
+                    .onSubmit {
+                        guard valid else { return }
+                        engine.recordHabitCompletion(habit.config.id, amount: parsed)
+                        showingCustomAmount = false
+                        now = Date()
+                    }
+                Text(habit.config.unit)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(RestPilotTheme.inkSecondary)
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 36)
+            .background(RestPilotTheme.fill, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .stroke(RestPilotTheme.water.opacity(0.35), lineWidth: 1)
+            )
+
+            Button {
+                guard valid else { return }
+                engine.recordHabitCompletion(habit.config.id, amount: parsed)
+                showingCustomAmount = false
+                now = Date()
+            } label: {
+                Text("记录")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 14)
+                    .frame(height: 36)
+                    .background(
+                        valid ? RestPilotTheme.water : RestPilotTheme.inkTertiary.opacity(0.4),
+                        in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    )
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(SoftPressStyle())
+            .disabled(!valid)
+        }
+    }
+
+    private func quickBreakRow(habits: [HabitViewState]) -> some View {
+        let count = (settings.eyeEnabled ? 1 : 0) + (settings.standEnabled ? 1 : 0) + (habits.isEmpty ? 0 : 1)
+        let compact = count >= 3
+        return HStack(spacing: 7) {
             if settings.eyeEnabled {
-                quickBreakButton("眼睛休息", systemImage: "eye") { engine.startBreak(.eye) }
+                quickBreakButton(
+                    compact ? "护眼" : "眼睛休息",
+                    systemImage: "eye",
+                    tint: RestPilotTheme.active,
+                    surface: RestPilotTheme.activeSurface
+                ) { engine.startBreak(.eye) }
             }
             if settings.standEnabled {
-                quickBreakButton("站立休息", systemImage: "figure.walk") { engine.startBreak(.stand) }
+                quickBreakButton(
+                    compact ? "站立" : "站立休息",
+                    systemImage: "figure.walk",
+                    tint: RestPilotTheme.stand,
+                    surface: RestPilotTheme.standSurface
+                ) { engine.startBreak(.stand) }
+            }
+            if let habit = habits.first {
+                quickBreakButton(
+                    compact ? "喝水" : habit.config.title,
+                    systemImage: habit.config.icon,
+                    tint: RestPilotTheme.water,
+                    surface: RestPilotTheme.waterSurface
+                ) { engine.startHabitBreak(habit.config.id) }
             }
         }
     }
 
-    /// Shown in place of the quick-break buttons when both plans are off.
+    /// Shown in place of the quick-break buttons when every plan is off.
     private var noPlanHint: some View {
         Button(action: openSettings) {
-            Text("还没有启用休息计划，去设置里打开")
+            Text("还没有启用休息或喝水计划，去设置里打开")
                 .font(.system(size: 12))
                 .foregroundStyle(RestPilotTheme.inkSecondary)
                 .frame(maxWidth: .infinity)
-                .frame(height: 44)
+                .frame(height: 42)
                 .background(RestPilotTheme.fill, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
                 .contentShape(Rectangle())
         }
@@ -143,19 +415,24 @@ struct MenuPopoverView: View {
     private func quickBreakButton(
         _ title: String,
         systemImage: String,
+        tint: Color,
+        surface: Color,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
-            HStack(spacing: 7) {
+            HStack(spacing: 6) {
                 Image(systemName: systemImage)
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(RestPilotTheme.active)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(tint)
+                    .frame(width: 22, height: 22)
+                    .background(surface, in: RoundedRectangle(cornerRadius: 6.5, style: .continuous))
                 Text(title)
-                    .font(.system(size: 13, weight: .medium))
+                    .font(.system(size: 12.5, weight: .medium))
                     .foregroundStyle(RestPilotTheme.ink)
+                    .lineLimit(1)
             }
             .frame(maxWidth: .infinity)
-            .frame(height: 44)
+            .frame(height: 40)
             .background(SoftSurface(cornerRadius: 13, shadowRadius: 8))
             .contentShape(Rectangle())
         }
@@ -163,24 +440,36 @@ struct MenuPopoverView: View {
     }
 
     private func footerRow(_ state: ScheduleViewState) -> some View {
-        HStack(spacing: 2) {
-            footerButton("重新计时") { engine.resetWork() }
-            if !state.isStopped {
-                footerButton("停止") { engine.stopSchedule() }
+        VStack(spacing: 4) {
+            Rectangle()
+                .fill(RestPilotTheme.hairline)
+                .frame(height: 1)
+                .padding(.horizontal, 2)
+            HStack(spacing: 2) {
+                footerButton("重新计时") {
+                    engine.resetWork()
+                    now = Date()
+                }
+                if !state.isStopped {
+                    footerButton("停止") {
+                        engine.stopSchedule()
+                        now = Date()
+                    }
+                }
+                Spacer()
+                footerIcon("gearshape", help: "设置", action: openSettings)
+                footerIcon("power", help: "退出 RestPilot") { NSApplication.shared.terminate(nil) }
             }
-            Spacer()
-            footerIcon("gearshape", help: "设置", action: openSettings)
-            footerIcon("power", help: "退出 RestPilot") { NSApplication.shared.terminate(nil) }
+            .foregroundStyle(RestPilotTheme.inkSecondary)
         }
-        .foregroundStyle(RestPilotTheme.inkSecondary)
     }
 
     private func footerButton(_ title: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(title)
-                .font(.system(size: 12))
+                .font(.system(size: 12, weight: .medium))
                 .padding(.horizontal, 8)
-                .frame(height: 36)
+                .frame(height: 32)
                 .contentShape(Rectangle())
         }
         .buttonStyle(SoftPressStyle())
@@ -194,7 +483,7 @@ struct MenuPopoverView: View {
         Button(action: action) {
             Image(systemName: systemImage)
                 .font(.system(size: 13, weight: .medium))
-                .frame(width: 34, height: 36)
+                .frame(width: 32, height: 32)
                 .contentShape(Rectangle())
         }
         .buttonStyle(SoftPressStyle())
@@ -202,11 +491,50 @@ struct MenuPopoverView: View {
         .accessibilityLabel(help)
     }
 
+    private func timerDisplayText(_ state: ScheduleViewState) -> String {
+        if state.isStopped { return "--:--" }
+        if !settings.hasCadencePlan && state.primaryHabitID == nil { return "--:--" }
+        return formattedCountdown(state.remaining)
+    }
+
+    private func cadenceTag(_ state: ScheduleViewState) -> String? {
+        if state.isStopped { return nil }
+        if state.primaryHabitID != nil { return "仅喝水模式" }
+        if settings.eyeEnabled && settings.standEnabled {
+            let current = min(settings.standAfterEyeBreaks, engine.snapshot.scheduledEyeBreaksSinceStand)
+            return "站立前 \(current)/\(settings.standAfterEyeBreaks) 轮"
+        }
+        return nil
+    }
+
+    private func habitTotalText(_ habit: HabitViewState) -> String {
+        if habit.config.dailyGoal > 0 {
+            return "\(habit.todayTotal) / \(habit.config.dailyGoal) \(habit.config.unit)"
+        }
+        return "\(habit.todayTotal) \(habit.config.unit)"
+    }
+
+    private func habitSubtitle(_ habit: HabitViewState) -> String {
+        if habit.isStopped { return "计时已停止" }
+        if habit.isGoalMet { return "今日目标已达成" }
+        if habit.isPaused { return "已暂停 · \(formattedShortRemaining(habit.remaining))后提醒" }
+        if habit.remaining <= 0 { return "即将随下次休息一起提醒" }
+        return "\(formattedShortRemaining(habit.remaining))后提醒"
+    }
+
     private func contextLine(_ state: ScheduleViewState) -> String {
         if state.isStopped { return "计时已停止" }
         if case .resting = state.phase { return state.content?.text ?? "休息一下" }
+        if case .habitResting(let id) = state.phase {
+            return state.content?.text ?? settings.habitConfig(id: id)?.title ?? "喝水提醒"
+        }
         if case .snoozed(let kind) = state.phase { return "后再次提醒\(kind.displayName)" }
-        guard let kind = engine.nextScheduledBreakKind() else { return "未启用休息计划" }
+        if let habitID = state.primaryHabitID, let config = settings.habitConfig(id: habitID) {
+            return "后提醒\(config.title)"
+        }
+        guard let kind = engine.nextScheduledBreakKind() else {
+            return settings.hasEnabledHabit ? "今日喝水目标已达成" : "未启用计划"
+        }
         switch kind {
         case .eye: return "后休息眼睛 \(settings.eyeBreakSeconds) 秒"
         case .stand: return "后站起来活动 \(settings.standBreakMinutes) 分钟"
@@ -222,15 +550,25 @@ struct MenuPopoverView: View {
         if state.isStopped { return "已停止" }
         if state.isPaused { return "已暂停" }
         if case .resting = state.phase { return "休息中" }
+        if case .habitResting = state.phase { return "喝水中" }
         if case .snoozed = state.phase { return "等待提醒" }
         return "专注中"
     }
 
     private func statusColor(_ state: ScheduleViewState) -> Color {
-        if state.isStopped { return RestPilotTheme.inkTertiary }
-        if state.isPaused { return RestPilotTheme.inkTertiary }
+        if state.isStopped || state.isPaused { return RestPilotTheme.inkTertiary }
+        if case .habitResting = state.phase { return RestPilotTheme.water }
+        if state.primaryHabitID != nil { return RestPilotTheme.water }
         if case .snoozed = state.phase { return RestPilotTheme.warning }
         return RestPilotTheme.active
+    }
+
+    private func primaryActionColor(_ state: ScheduleViewState) -> Color {
+        state.primaryHabitID != nil ? RestPilotTheme.water : RestPilotTheme.active
+    }
+
+    private func primaryActionSurface(_ state: ScheduleViewState) -> Color {
+        state.primaryHabitID != nil ? RestPilotTheme.waterSurface : RestPilotTheme.activeSurface
     }
 
     private func primaryActionTitle(_ state: ScheduleViewState) -> String {

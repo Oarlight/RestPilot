@@ -8,6 +8,162 @@ enum BreakKind: String, Codable, CaseIterable, Identifiable, Sendable {
     var displayName: String { self == .eye ? "眼睛休息" : "站立休息" }
 }
 
+enum BuiltInHabitID {
+    static let water = "water"
+}
+
+/// User-customizable cup / measure preset for an interval habit (e.g. "保温杯 500 ml").
+struct HabitMeasurePreset: Codable, Equatable, Identifiable, Hashable, Sendable {
+    var id = UUID()
+    var name: String
+    var amount: Int
+}
+
+/// Configurable interval-based habit reminder (e.g. hydration). Designed as a
+/// general second track alongside the eye/stand rest cadence so future habits
+/// reuse scheduling, coalescing, full-screen overlays and daily goal tracking.
+struct HabitReminderConfig: Codable, Equatable, Identifiable, Sendable {
+    var id: String
+    var title: String
+    var subtitle: String
+    var unit: String
+    var icon: String
+    var enabled: Bool
+    var intervalMinutes: Int
+    var overlayDurationSeconds: Int
+    var dailyGoal: Int
+    var presets: [HabitMeasurePreset]
+    var defaultPresetID: UUID?
+    var contents: [BreakContent]
+
+    var interval: TimeInterval { TimeInterval(max(1, intervalMinutes) * 60) }
+    var overlayDuration: TimeInterval { TimeInterval(max(5, overlayDurationSeconds)) }
+
+    var resolvedPresets: [HabitMeasurePreset] {
+        let valid = presets.filter { $0.amount > 0 }
+        return valid.isEmpty ? Self.defaultWaterPresets : valid
+    }
+
+    var defaultPreset: HabitMeasurePreset {
+        let list = resolvedPresets
+        if let defaultPresetID, let match = list.first(where: { $0.id == defaultPresetID }) {
+            return match
+        }
+        return list.first ?? HabitMeasurePreset(name: "水杯", amount: 250)
+    }
+
+    var defaultAmount: Int { max(1, defaultPreset.amount) }
+
+    func enabledContents() -> [BreakContent] {
+        contents.filter(\.isEnabled)
+    }
+
+    static let defaultWaterPresets: [HabitMeasurePreset] = {
+        let small = HabitMeasurePreset(
+            id: UUID(uuidString: "11111111-1111-1111-1111-111111111101")!,
+            name: "小口",
+            amount: 150
+        )
+        let regular = HabitMeasurePreset(
+            id: UUID(uuidString: "11111111-1111-1111-1111-111111111102")!,
+            name: "水杯",
+            amount: 250
+        )
+        let tumbler = HabitMeasurePreset(
+            id: UUID(uuidString: "11111111-1111-1111-1111-111111111103")!,
+            name: "保温杯",
+            amount: 500
+        )
+        return [small, regular, tumbler]
+    }()
+
+    static let defaultWater = HabitReminderConfig(
+        id: BuiltInHabitID.water,
+        title: "喝水提醒",
+        subtitle: "规律补水，保持清醒与专注",
+        unit: "ml",
+        icon: "drop.fill",
+        enabled: true,
+        intervalMinutes: 45,
+        overlayDurationSeconds: 15,
+        dailyGoal: 2000,
+        presets: defaultWaterPresets,
+        defaultPresetID: defaultWaterPresets[1].id,
+        contents: [
+            BreakContent(text: "喝几口温水，给身体补补水"),
+            BreakContent(text: "拿起水杯喝两口，润润喉咙"),
+            BreakContent(text: "起身接杯水，顺便放松一下")
+        ]
+    )
+}
+
+struct HabitRecord: Codable, Equatable, Identifiable, Sendable {
+    var id: UUID
+    var habitID: String
+    var amount: Int
+    var completedAt: Date
+}
+
+struct HabitReminderRuntimeState: Codable, Equatable, Sendable {
+    var nextAt: Date
+    var lastContentID: UUID? = nil
+    var isSnoozed: Bool = false
+}
+
+struct HabitViewState: Equatable, Identifiable, Sendable {
+    var config: HabitReminderConfig
+    var remaining: TimeInterval
+    var todayTotal: Int
+    var lastTodayAmount: Int?
+    var isGoalMet: Bool
+    var isSnoozed: Bool
+    var isPaused: Bool
+    var isStopped: Bool
+
+    var id: String { config.id }
+    var goalProgress: Double {
+        guard config.dailyGoal > 0 else { return 0 }
+        return min(1, Double(todayTotal) / Double(config.dailyGoal))
+    }
+}
+
+struct HabitOverlaySession: Equatable, Identifiable, Sendable {
+    var id: UUID
+    var config: HabitReminderConfig
+    var source: BreakSource
+    var startedAt: Date
+    var content: BreakContent
+    var todayTotal: Int
+
+    var allowsSnooze: Bool { source != .manual }
+}
+
+/// Rules governing how independent habit clocks coalesce into nearby eye/stand
+/// breaks so full-screen overlays do not fire back-to-back.
+enum HabitCoalescePolicy {
+    /// If a habit is due within this window when an eye/stand break starts,
+    /// attach the habit check-in to that break overlay.
+    static let leadWindow: TimeInterval = 5 * 60
+    /// If a habit becomes due while an eye/stand break is this close, hold off
+    /// and ride along with that break instead of interrupting work early.
+    static let deferWindow: TimeInterval = 10 * 60
+    /// Default snooze length for habit reminders.
+    static let snoozeMinutes = 10
+}
+
+/// Identifies a reminder target across content management and overlay previews.
+enum ReminderTarget: Hashable, Identifiable, Sendable {
+    case `break`(BreakKind)
+    case habit(String)
+
+    var id: String {
+        switch self {
+        case .break(let kind): return "break.\(kind.rawValue)"
+        case .habit(let habitID): return "habit.\(habitID)"
+        }
+    }
+}
+
 enum BreakSource: String, Codable, Sendable {
     case scheduled
     case manual
@@ -52,6 +208,8 @@ struct BreakSession: Equatable, Identifiable, Sendable {
     /// How much longer this break is than the configured duration because of
     /// outstanding rest debt.
     var extendedBy: TimeInterval
+    /// Habit reminders coalesced into this full-screen break.
+    var attachedHabits: [HabitReminderConfig] = []
 
     var allowsSnooze: Bool { source != .manual }
 
@@ -102,6 +260,13 @@ func formattedRestDebt(_ debt: TimeInterval) -> String {
     let seconds = max(0, Int(debt.rounded()))
     if seconds < 60 { return "\(seconds) 秒" }
     let minutes = Int((Double(seconds) / 60).rounded())
+    return "\(minutes) 分钟"
+}
+
+func formattedShortRemaining(_ interval: TimeInterval) -> String {
+    let seconds = max(0, Int(ceil(interval)))
+    if seconds < 60 { return "\(seconds) 秒" }
+    let minutes = Int((Double(seconds) / 60).rounded(.up))
     return "\(minutes) 分钟"
 }
 
@@ -228,6 +393,9 @@ struct AppSettings: Codable, Equatable, Sendable {
     var selectedBackgroundID: String? = nil
     var customBackgroundPath: String? = nil
     var backgroundDimValue: Double? = nil
+    // Optional storage keeps settings saved by older builds decodable while
+    // supporting multiple independent habit reminders.
+    var habitRemindersValue: [HabitReminderConfig]? = nil
 
     var eyeContents = [BreakContent(text: "看看远处，让眼睛放松一下")]
     var standContents = [
@@ -237,6 +405,41 @@ struct AppSettings: Codable, Equatable, Sendable {
     ]
 
     static let `default` = AppSettings()
+
+    var habitReminders: [HabitReminderConfig] {
+        get {
+            guard let stored = habitRemindersValue, !stored.isEmpty else {
+                return [.defaultWater]
+            }
+            return stored
+        }
+        set {
+            habitRemindersValue = newValue
+        }
+    }
+
+    var waterReminder: HabitReminderConfig {
+        get {
+            habitReminders.first { $0.id == BuiltInHabitID.water } ?? .defaultWater
+        }
+        set {
+            var list = habitReminders
+            if let index = list.firstIndex(where: { $0.id == BuiltInHabitID.water }) {
+                list[index] = newValue
+            } else {
+                list.insert(newValue, at: 0)
+            }
+            habitRemindersValue = list
+        }
+    }
+
+    func habitConfig(id: String) -> HabitReminderConfig? {
+        habitReminders.first { $0.id == id }
+    }
+
+    var hasCadencePlan: Bool { eyeEnabled || standEnabled }
+    var hasEnabledHabit: Bool { habitReminders.contains(where: \.enabled) }
+    var hasAnyPlan: Bool { hasCadencePlan || hasEnabledHabit }
 
     var strengthenSkipReminders: Bool {
         get { strengthenSkipRemindersValue ?? true }
@@ -297,6 +500,24 @@ struct AppSettings: Codable, Equatable, Sendable {
         let values = kind == .eye ? eyeContents : standContents
         return values.filter(\.isEnabled)
     }
+
+    func contents(for target: ReminderTarget) -> [BreakContent] {
+        switch target {
+        case .break(let kind):
+            return contents(for: kind)
+        case .habit(let id):
+            return habitConfig(id: id)?.enabledContents() ?? []
+        }
+    }
+
+    func duration(for target: ReminderTarget) -> TimeInterval {
+        switch target {
+        case .break(let kind):
+            return duration(for: kind)
+        case .habit(let id):
+            return habitConfig(id: id)?.overlayDuration ?? HabitReminderConfig.defaultWater.overlayDuration
+        }
+    }
 }
 
 enum ActivePhase: Codable, Equatable, Sendable {
@@ -304,6 +525,14 @@ enum ActivePhase: Codable, Equatable, Sendable {
     case working
     case snoozed(BreakKind)
     case resting(BreakKind)
+    case habitResting(String)
+
+    var isOverlayActive: Bool {
+        switch self {
+        case .resting, .habitResting: return true
+        case .stopped, .working, .snoozed: return false
+        }
+    }
 }
 
 enum PauseReason: String, Codable, Hashable, Sendable {
@@ -330,6 +559,17 @@ struct ScheduleSnapshot: Codable, Equatable, Sendable {
     /// When the current away span (idle, locked or asleep) began. Independent
     /// of `pausedAt`, which also covers manual pauses.
     var awayStartedAt: Date? = nil
+    /// Per-habit cooldown clock and last shown prompt.
+    var habitStates: [String: HabitReminderRuntimeState] = [:]
+    /// Dated habit check-in records (today's progress derives from these).
+    var habitRecords: [HabitRecord] = []
+    /// Habit IDs coalesced into the active eye/stand break overlay.
+    var attachedHabitIDs: [String] = []
+    /// Subset of `attachedHabitIDs` checked off during the active break.
+    var completedAttachedHabitIDs: Set<String> = []
+    /// Saved focus countdown while a standalone habit overlay temporarily runs.
+    var suspendedWorkRemaining: TimeInterval? = nil
+    var suspendedWorkDuration: TimeInterval? = nil
 
     private enum CodingKeys: String, CodingKey {
         case phase
@@ -348,6 +588,12 @@ struct ScheduleSnapshot: Codable, Equatable, Sendable {
         case completedEyeBreaks
         case awayPeriods
         case awayStartedAt
+        case habitStates
+        case habitRecords
+        case attachedHabitIDs
+        case completedAttachedHabitIDs
+        case suspendedWorkRemaining
+        case suspendedWorkDuration
     }
 
     init(
@@ -364,7 +610,13 @@ struct ScheduleSnapshot: Codable, Equatable, Sendable {
         currentBreakSource: BreakSource? = nil,
         recentBreaks: [BreakRecord] = [],
         awayPeriods: [AwayPeriod] = [],
-        awayStartedAt: Date? = nil
+        awayStartedAt: Date? = nil,
+        habitStates: [String: HabitReminderRuntimeState] = [:],
+        habitRecords: [HabitRecord] = [],
+        attachedHabitIDs: [String] = [],
+        completedAttachedHabitIDs: Set<String> = [],
+        suspendedWorkRemaining: TimeInterval? = nil,
+        suspendedWorkDuration: TimeInterval? = nil
     ) {
         self.phase = phase
         self.phaseStartedAt = phaseStartedAt
@@ -380,6 +632,12 @@ struct ScheduleSnapshot: Codable, Equatable, Sendable {
         self.recentBreaks = recentBreaks
         self.awayPeriods = awayPeriods
         self.awayStartedAt = awayStartedAt
+        self.habitStates = habitStates
+        self.habitRecords = habitRecords
+        self.attachedHabitIDs = attachedHabitIDs
+        self.completedAttachedHabitIDs = completedAttachedHabitIDs
+        self.suspendedWorkRemaining = suspendedWorkRemaining
+        self.suspendedWorkDuration = suspendedWorkDuration
     }
 
     init(from decoder: Decoder) throws {
@@ -405,6 +663,12 @@ struct ScheduleSnapshot: Codable, Equatable, Sendable {
         recentBreaks = try values.decodeIfPresent([BreakRecord].self, forKey: .recentBreaks) ?? []
         awayPeriods = try values.decodeIfPresent([AwayPeriod].self, forKey: .awayPeriods) ?? []
         awayStartedAt = try values.decodeIfPresent(Date.self, forKey: .awayStartedAt)
+        habitStates = try values.decodeIfPresent([String: HabitReminderRuntimeState].self, forKey: .habitStates) ?? [:]
+        habitRecords = try values.decodeIfPresent([HabitRecord].self, forKey: .habitRecords) ?? []
+        attachedHabitIDs = try values.decodeIfPresent([String].self, forKey: .attachedHabitIDs) ?? []
+        completedAttachedHabitIDs = try values.decodeIfPresent(Set<String>.self, forKey: .completedAttachedHabitIDs) ?? []
+        suspendedWorkRemaining = try values.decodeIfPresent(TimeInterval.self, forKey: .suspendedWorkRemaining)
+        suspendedWorkDuration = try values.decodeIfPresent(TimeInterval.self, forKey: .suspendedWorkDuration)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -423,6 +687,12 @@ struct ScheduleSnapshot: Codable, Equatable, Sendable {
         try values.encode(recentBreaks, forKey: .recentBreaks)
         try values.encode(awayPeriods, forKey: .awayPeriods)
         try values.encodeIfPresent(awayStartedAt, forKey: .awayStartedAt)
+        try values.encode(habitStates, forKey: .habitStates)
+        try values.encode(habitRecords, forKey: .habitRecords)
+        try values.encode(attachedHabitIDs, forKey: .attachedHabitIDs)
+        try values.encode(completedAttachedHabitIDs, forKey: .completedAttachedHabitIDs)
+        try values.encodeIfPresent(suspendedWorkRemaining, forKey: .suspendedWorkRemaining)
+        try values.encodeIfPresent(suspendedWorkDuration, forKey: .suspendedWorkDuration)
     }
 }
 
@@ -432,6 +702,9 @@ struct ScheduleViewState: Equatable, Sendable {
     var duration: TimeInterval
     var pauseReasons: Set<PauseReason>
     var content: BreakContent?
+    /// Non-nil when eye/stand are both disabled and the main timer is tracking
+    /// the next due habit reminder instead.
+    var primaryHabitID: String? = nil
 
     var isPaused: Bool { !pauseReasons.isEmpty }
     var isStopped: Bool { phase == .stopped }

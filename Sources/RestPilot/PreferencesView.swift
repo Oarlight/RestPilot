@@ -8,9 +8,9 @@ import UniformTypeIdentifiers
 enum SettingsWindowMetrics {
     static let minWidth: CGFloat = 760
     static let minHeight: CGFloat = 520
-    static let defaultSize = CGSize(width: 800, height: 560)
-    static let maxSize = CGSize(width: 940, height: 720)
-    static let sidebarWidth: CGFloat = 172
+    static let defaultSize = CGSize(width: 820, height: 590)
+    static let maxSize = CGSize(width: 960, height: 760)
+    static let sidebarWidth: CGFloat = 180
     static let pageMaxWidth: CGFloat = 720
 }
 
@@ -34,18 +34,18 @@ enum SettingsSection: String, CaseIterable, Identifiable {
 struct PreferencesView: View {
     @State private var settings: AppSettings
     @State private var selection: SettingsSection?
-    @State private var contentKind: BreakKind = .eye
+    @State private var contentTarget: ReminderTarget = .break(.eye)
     @State private var selectedContentID: UUID?
     @State private var draggedContentID: UUID?
     @State private var launchError: String?
     let onSave: (AppSettings) -> Void
-    let onPreview: (BreakKind, AppSettings) -> Void
+    let onPreview: (ReminderTarget, AppSettings) -> Void
 
     init(
         settings: AppSettings,
         initialSelection: SettingsSection = .general,
         onSave: @escaping (AppSettings) -> Void,
-        onPreview: @escaping (BreakKind, AppSettings) -> Void
+        onPreview: @escaping (ReminderTarget, AppSettings) -> Void
     ) {
         _settings = State(initialValue: settings)
         _selection = State(initialValue: initialSelection)
@@ -56,13 +56,16 @@ struct PreferencesView: View {
     var body: some View {
         HStack(spacing: 0) {
             sidebar
+            Rectangle()
+                .fill(RestPilotTheme.hairline)
+                .frame(width: 1)
             ScrollView {
                 VStack(alignment: .leading, spacing: 22) {
                     pageHeader
                     pageContent
                 }
                 .padding(.horizontal, 28)
-                .padding(.top, 8)
+                .padding(.top, 14)
                 .padding(.bottom, 32)
                 .frame(maxWidth: SettingsWindowMetrics.pageMaxWidth, alignment: .topLeading)
                 .frame(maxWidth: .infinity, alignment: .top)
@@ -85,7 +88,28 @@ struct PreferencesView: View {
     }
 
     private var sidebar: some View {
-        VStack(alignment: .leading, spacing: 3) {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 9) {
+                IconBadge(
+                    systemImage: "sparkles",
+                    tint: RestPilotTheme.active,
+                    surface: RestPilotTheme.activeSurface,
+                    size: 28,
+                    iconSize: 13
+                )
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("RestPilot")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(RestPilotTheme.ink)
+                    Text("本地休息助手")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(RestPilotTheme.inkTertiary)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.top, 6)
+            .padding(.bottom, 12)
+
             ForEach(SettingsSection.allCases) { section in
                 sidebarRow(section)
             }
@@ -94,6 +118,8 @@ struct PreferencesView: View {
         .padding(.horizontal, 12)
         .padding(.top, 8)
         .frame(width: SettingsWindowMetrics.sidebarWidth)
+        .frame(maxHeight: .infinity)
+        .background(RestPilotTheme.sidebar)
     }
 
     private func sidebarRow(_ section: SettingsSection) -> some View {
@@ -107,13 +133,20 @@ struct PreferencesView: View {
                     .foregroundStyle(selected ? RestPilotTheme.active : RestPilotTheme.inkSecondary)
                     .frame(width: 18)
                 Text(section.rawValue)
-                    .font(.system(size: 13, weight: selected ? .medium : .regular))
+                    .font(.system(size: 13, weight: selected ? .semibold : .regular))
                     .foregroundStyle(selected ? RestPilotTheme.ink : RestPilotTheme.inkSecondary)
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, 10)
-            .frame(height: 34)
-            .background(SoftSurface(cornerRadius: 10, shadowRadius: 6).opacity(selected ? 1 : 0))
+            .frame(height: 35)
+            .background(
+                SoftSurface(
+                    cornerRadius: 10,
+                    shadowRadius: selected ? 6 : 0,
+                    fill: selected ? RestPilotTheme.cardElevated : .clear,
+                    stroke: selected ? RestPilotTheme.hairline : .clear
+                )
+            )
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -144,8 +177,8 @@ struct PreferencesView: View {
     private var pageSubtitle: String {
         switch selection ?? .general {
         case .general: return "控制 RestPilot 如何随系统运行，以及什么时候暂停计时。"
-        case .plans: return "组合短休息和站立休息，建立适合你的工作节奏。"
-        case .content: return "管理休息时展示的文字和图片，并随时预览效果。"
+        case .plans: return "组合护眼、站立与喝水提醒，建立顺手不打断的工作节奏。"
+        case .content: return "管理休息与喝水时展示的文字和图片，并随时预览效果。"
         case .appearance: return "调整休息画面、显示器、声音与菜单栏表现。"
         }
     }
@@ -153,17 +186,29 @@ struct PreferencesView: View {
     private var generalPage: some View {
         VStack(spacing: 22) {
             SettingsGroup(title: "启动") {
-                SettingsRow(title: "开机自动启动", detail: "登录 Mac 后自动开始运行") {
+                SettingsRow(
+                    title: "开机自动启动",
+                    detail: "登录 Mac 后自动开始运行",
+                    icon: ("power", RestPilotTheme.active, RestPilotTheme.activeSurface)
+                ) {
                     Toggle("", isOn: $settings.launchAtLogin).labelsHidden()
                         .onChange(of: settings.launchAtLogin) { updateLaunchAtLogin($0) }
                 }
             }
             SettingsGroup(title: "智能暂停") {
-                SettingsRow(title: "锁屏或睡眠时暂停", detail: "返回后从原来的剩余时间继续") {
+                SettingsRow(
+                    title: "锁屏或睡眠时暂停",
+                    detail: "返回后从原来的剩余时间继续，护眼与喝水同步暂停",
+                    icon: ("lock.fill", RestPilotTheme.stand, RestPilotTheme.standSurface)
+                ) {
                     Toggle("", isOn: $settings.pauseWhenLocked).labelsHidden()
                 }
                 RowDivider()
-                SettingsRow(title: "长时间无操作时暂停", detail: "避免离开电脑时仍累计工作时间") {
+                SettingsRow(
+                    title: "长时间无操作时暂停",
+                    detail: "避免离开电脑时仍累计工作与喝水间隔",
+                    icon: ("moon.zzz.fill", RestPilotTheme.water, RestPilotTheme.waterSurface)
+                ) {
                     Toggle("", isOn: $settings.pauseWhenIdle).labelsHidden()
                 }
                 if settings.pauseWhenIdle {
@@ -185,19 +230,21 @@ struct PreferencesView: View {
         VStack(spacing: 22) {
             planGroup(kind: .eye, enabled: $settings.eyeEnabled)
             planGroup(kind: .stand, enabled: $settings.standEnabled)
+            waterPlanGroup
             SettingsGroup(
                 title: "休息欠账",
-                footer: "完成或部分完成的休息按实际时长抵扣，离开电脑 15 分钟以上也算休息。欠账隔天清零，自动休息始终可以延后。"
+                footer: "仅针对眼睛与站立休息：完成或部分完成的休息按实际时长抵扣，离开电脑 15 分钟以上也算休息。欠账隔天清零。"
             ) {
                 SettingsRow(
                     title: "记录当天欠下的休息",
-                    detail: "跳过的时长会累计。欠账多时下一次休息适度延长，跳过需等待 10 秒"
+                    detail: "跳过的时长会累计。欠账多时下一次休息适度延长，跳过需等待 10 秒",
+                    icon: ("clock.arrow.circlepath", RestPilotTheme.warning, RestPilotTheme.warningSurface)
                 ) {
                     Toggle("", isOn: $settings.strengthenSkipReminders).labelsHidden()
                 }
             }
-            if !settings.eyeEnabled && !settings.standEnabled {
-                Label("至少启用一种休息计划，否则当前工作周期结束后会自动停止。", systemImage: "exclamationmark.triangle")
+            if !settings.hasAnyPlan {
+                Label("至少启用一种休息或喝水计划，否则当前工作周期结束后会自动停止。", systemImage: "exclamationmark.triangle")
                     .font(.system(size: 12))
                     .foregroundStyle(RestPilotTheme.warning)
                     .padding(.horizontal, 14)
@@ -212,7 +259,11 @@ struct PreferencesView: View {
     }
 
     private func planGroup(kind: BreakKind, enabled: Binding<Bool>) -> some View {
-        SettingsGroup(
+        let icon: (String, Color, Color) = kind == .eye
+            ? ("eye", RestPilotTheme.active, RestPilotTheme.activeSurface)
+            : ("figure.walk", RestPilotTheme.stand, RestPilotTheme.standSurface)
+
+        return SettingsGroup(
             title: kind.displayName,
             footer: kind == .stand && enabled.wrappedValue
                 ? "例如设为 2：眼睛休息、工作、眼睛休息、工作，然后站立休息。"
@@ -220,9 +271,12 @@ struct PreferencesView: View {
         ) {
             SettingsRow(
                 title: kind == .eye ? "提醒我看看远处" : "提醒我站起来活动",
-                detail: kind == .eye ? "短暂离开屏幕，缓解眼部疲劳" : "定期起身，活动一下身体"
+                detail: kind == .eye ? "短暂离开屏幕，缓解眼部疲劳" : "定期起身，活动一下身体",
+                icon: icon
             ) {
-                Toggle("", isOn: enabled).labelsHidden()
+                Toggle("", isOn: enabled)
+                    .labelsHidden()
+                    .toggleStyle(SoftSwitchStyle(onColor: icon.1))
             }
             if enabled.wrappedValue {
                 RowDivider()
@@ -237,30 +291,181 @@ struct PreferencesView: View {
                 }
                 RowDivider()
                 SettingsRow(title: "看看效果") {
-                    softButton("预览") { onPreview(kind, settings) }
+                    softButton("预览") { onPreview(.break(kind), settings) }
                 }
             }
         }
     }
 
+    private var waterPlanGroup: some View {
+        let water = $settings.waterReminder
+        let presets = settings.waterReminder.presets
+        let maxAmount = Double(presets.map(\.amount).max() ?? 500)
+        let defaultID = settings.waterReminder.defaultPreset.id
+
+        return SettingsGroup(
+            title: "喝水提醒",
+            footer: water.wrappedValue.enabled
+                ? "临近护眼或站立休息时会自动顺路合并提示；自定义水杯会同步出现在菜单栏和全屏喝水界面，默认水杯用于倒计时结束自动记账。"
+                : nil
+        ) {
+            SettingsRow(
+                title: "定时提醒喝水",
+                detail: "独立间隔计时，按每日饮水总量与自定义水杯记录",
+                icon: ("drop.fill", RestPilotTheme.water, RestPilotTheme.waterSurface)
+            ) {
+                Toggle("", isOn: water.enabled)
+                    .labelsHidden()
+                    .toggleStyle(SoftSwitchStyle(onColor: RestPilotTheme.water))
+            }
+            if water.wrappedValue.enabled {
+                RowDivider()
+                numberRow("每隔多久提醒喝水", value: water.intervalMinutes, range: 10...180, unit: "分钟", step: 5)
+                RowDivider()
+                numberRow("每日饮水目标", value: water.dailyGoal, range: 500...5000, unit: "ml", step: 100)
+                RowDivider()
+                numberRow("全屏停留时长", value: water.overlayDurationSeconds, range: 5...120, unit: "秒", step: 5)
+                RowDivider()
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("我的水杯")
+                                .font(.system(size: 13.5, weight: .medium))
+                                .foregroundStyle(RestPilotTheme.ink)
+                            Text("配置常用的水杯名称与容量，菜单栏也可点击 + 临时输入任意毫升")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(RestPilotTheme.inkSecondary)
+                        }
+                        Spacer(minLength: 8)
+                        softButton("添加水杯") { addWaterCup() }
+                    }
+
+                    VStack(spacing: 8) {
+                        ForEach(Array(presets.enumerated()), id: \.element.id) { index, preset in
+                            let isDefault = preset.id == defaultID
+                            let fillRatio = Double(preset.amount) / max(1, maxAmount)
+                            HStack(spacing: 10) {
+                                WaterCupGlyph(
+                                    fillFraction: fillRatio,
+                                    tint: RestPilotTheme.water,
+                                    stroke: isDefault ? RestPilotTheme.water : RestPilotTheme.inkTertiary,
+                                    width: 14,
+                                    height: 17
+                                )
+                                TextField("水杯名称", text: waterCupNameBinding(index: index))
+                                    .textFieldStyle(.plain)
+                                    .font(.system(size: 13, weight: .medium))
+                                    .foregroundStyle(RestPilotTheme.ink)
+                                    .padding(.horizontal, 9)
+                                    .frame(width: 96, height: 28)
+                                    .background(RestPilotTheme.fill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                                Spacer(minLength: 6)
+
+                                StepperNumberField(
+                                    title: "\(preset.name)容量",
+                                    value: waterCupAmountBinding(index: index),
+                                    range: 50...2000,
+                                    unit: "ml",
+                                    step: 50
+                                )
+
+                                Button {
+                                    settings.waterReminder.defaultPresetID = preset.id
+                                } label: {
+                                    Text(isDefault ? "默认" : "设为默认")
+                                        .font(.system(size: 11, weight: isDefault ? .semibold : .medium))
+                                        .foregroundStyle(isDefault ? RestPilotTheme.water : RestPilotTheme.inkSecondary)
+                                        .frame(width: 62, height: 26)
+                                        .background(
+                                            isDefault ? RestPilotTheme.waterSurface : RestPilotTheme.fill,
+                                            in: Capsule()
+                                        )
+                                        .contentShape(Capsule())
+                                }
+                                .buttonStyle(SoftPressStyle())
+
+                                Button {
+                                    removeWaterCup(at: index)
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .foregroundStyle(presets.count > 1 ? RestPilotTheme.inkSecondary : RestPilotTheme.inkTertiary.opacity(0.35))
+                                        .frame(width: 26, height: 26)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(presets.count <= 1)
+                                .help("删除水杯")
+                                .accessibilityLabel("删除水杯")
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background(
+                                RestPilotTheme.canvas.opacity(0.65),
+                                in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                    .stroke(isDefault ? RestPilotTheme.water.opacity(0.28) : RestPilotTheme.hairline, lineWidth: 1)
+                            )
+                        }
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 13)
+                RowDivider()
+                SettingsRow(title: "看看效果") {
+                    softButton("预览") { onPreview(.habit(BuiltInHabitID.water), settings) }
+                }
+            }
+        }
+    }
+
+    private func waterCupNameBinding(index: Int) -> Binding<String> {
+        Binding(
+            get: {
+                let list = settings.waterReminder.presets
+                return list.indices.contains(index) ? list[index].name : ""
+            },
+            set: { newValue in
+                guard settings.waterReminder.presets.indices.contains(index) else { return }
+                settings.waterReminder.presets[index].name = newValue
+            }
+        )
+    }
+
+    private func waterCupAmountBinding(index: Int) -> Binding<Int> {
+        Binding(
+            get: {
+                let list = settings.waterReminder.presets
+                return list.indices.contains(index) ? list[index].amount : 250
+            },
+            set: { newValue in
+                guard settings.waterReminder.presets.indices.contains(index) else { return }
+                settings.waterReminder.presets[index].amount = newValue
+            }
+        )
+    }
+
+    private func addWaterCup() {
+        let nextIndex = settings.waterReminder.presets.count + 1
+        let cup = HabitMeasurePreset(name: "水杯 \(nextIndex)", amount: 300)
+        settings.waterReminder.presets.append(cup)
+    }
+
+    private func removeWaterCup(at index: Int) {
+        guard settings.waterReminder.presets.count > 1,
+              settings.waterReminder.presets.indices.contains(index) else { return }
+        let removed = settings.waterReminder.presets.remove(at: index)
+        if settings.waterReminder.defaultPresetID == removed.id {
+            settings.waterReminder.defaultPresetID = settings.waterReminder.presets.first?.id
+        }
+    }
+
     private func numberRow(_ title: String, value: Binding<Int>, range: ClosedRange<Int>, unit: String, step: Int = 1) -> some View {
         SettingsRow(title: title) {
-            HStack(spacing: 8) {
-                TextField("", value: value, format: .number)
-                    .textFieldStyle(.plain)
-                    .multilineTextAlignment(.center)
-                    .font(.system(size: 13, weight: .medium))
-                    .monospacedDigit()
-                    .foregroundStyle(RestPilotTheme.ink)
-                    .frame(width: 52, height: 28)
-                    .background(RestPilotTheme.fill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .onChange(of: value.wrappedValue) { value.wrappedValue = min(range.upperBound, max(range.lowerBound, $0)) }
-                    .accessibilityLabel(title)
-                Text(unit)
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(RestPilotTheme.inkSecondary)
-                    .frame(width: 28, alignment: .leading)
-            }
+            StepperNumberField(title: title, value: value, range: range, unit: unit, step: step)
         }
     }
 
@@ -278,20 +483,26 @@ struct PreferencesView: View {
         .buttonStyle(SoftPressStyle())
     }
 
+    private var availableContentTargets: [ReminderTarget] {
+        [.break(.eye), .break(.stand)] + settings.habitReminders.map { .habit($0.id) }
+    }
+
     private var contentPage: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Picker("内容类型", selection: $contentKind) {
-                ForEach(BreakKind.allCases) { Text($0.displayName).tag($0) }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .controlSize(.regular)
-            .frame(width: 220)
+            SoftSegmentedControl(
+                options: availableContentTargets,
+                selection: $contentTarget,
+                label: { targetTitle($0) },
+                icon: { targetIcon($0) },
+                activeTint: { targetTint($0) }
+            )
+            .frame(maxWidth: 360)
+
             HStack(alignment: .top, spacing: 18) {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
                         Text("内容库")
-                            .font(.system(size: 12, weight: .medium))
+                            .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(RestPilotTheme.inkSecondary)
                         Spacer()
                         Button { addContent() } label: {
@@ -317,27 +528,47 @@ struct PreferencesView: View {
                         Spacer()
                     }
                 }
-                .frame(minWidth: 250, maxWidth: 340)
+                .frame(minWidth: 240, maxWidth: 330)
 
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
                         Text("实时预览")
-                            .font(.system(size: 12, weight: .medium))
+                            .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(RestPilotTheme.inkSecondary)
                         Spacer()
-                        softButton("全屏预览") { onPreview(contentKind, settings) }
+                        softButton("全屏预览") { onPreview(contentTarget, settings) }
                     }
                     .padding(.horizontal, 4)
-                    InlineBreakPreview(kind: contentKind, content: selectedContent, settings: settings)
+                    InlineBreakPreview(target: contentTarget, content: selectedContent, settings: settings)
                 }
                 .frame(minWidth: 210, maxWidth: .infinity)
             }
         }
-        .onChange(of: contentKind) { _ in selectedContentID = nil }
+        .onChange(of: contentTarget) { _ in selectedContentID = nil }
+    }
+
+    private var activeContentsBinding: Binding<[BreakContent]> {
+        switch contentTarget {
+        case .break(.eye):
+            return $settings.eyeContents
+        case .break(.stand):
+            return $settings.standContents
+        case .habit(let id):
+            return Binding(
+                get: { settings.habitConfig(id: id)?.contents ?? [] },
+                set: { updated in
+                    var list = settings.habitReminders
+                    if let index = list.firstIndex(where: { $0.id == id }) {
+                        list[index].contents = updated
+                        settings.habitReminders = list
+                    }
+                }
+            )
+        }
     }
 
     @ViewBuilder private var contentCards: some View {
-        let binding = contentKind == .eye ? $settings.eyeContents : $settings.standContents
+        let binding = activeContentsBinding
         if binding.wrappedValue.isEmpty {
             SoftCard {
                 VStack(spacing: 8) {
@@ -373,6 +604,7 @@ struct PreferencesView: View {
 
     private func contentCard(binding: Binding<[BreakContent]>, index: Int, item: BreakContent) -> some View {
         let selected = selectedContentID == item.id
+        let tint = targetTint(contentTarget)
         return VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
                 Image(systemName: "line.3.horizontal")
@@ -380,9 +612,11 @@ struct PreferencesView: View {
                     .foregroundStyle(RestPilotTheme.inkTertiary)
                 Text(item.isEnabled ? "已启用" : "已停用")
                     .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(item.isEnabled ? RestPilotTheme.active : RestPilotTheme.inkTertiary)
+                    .foregroundStyle(item.isEnabled ? tint : RestPilotTheme.inkTertiary)
                 Spacer()
-                Toggle("启用这条提示", isOn: binding[index].isEnabled).labelsHidden()
+                Toggle("启用这条提示", isOn: binding[index].isEnabled)
+                    .labelsHidden()
+                    .toggleStyle(SoftSwitchStyle(onColor: tint))
                 Menu {
                     Button("复制") { duplicateContent(binding: binding, index: index) }
                     if item.imagePath != nil {
@@ -396,7 +630,7 @@ struct PreferencesView: View {
                     .tint(RestPilotTheme.inkSecondary)
                     .accessibilityLabel("更多操作")
             }
-            TextField("输入休息提示…", text: binding[index].text, axis: .vertical)
+            TextField("输入提示内容…", text: binding[index].text, axis: .vertical)
                 .font(.system(size: 14, weight: .medium))
                 .foregroundStyle(RestPilotTheme.ink)
                 .textFieldStyle(.plain)
@@ -409,13 +643,13 @@ struct PreferencesView: View {
                 Spacer()
                 softButton("预览此条") {
                     selectedContentID = item.id
-                    onPreview(contentKind, settingsWithSelectedFirst(item))
+                    onPreview(contentTarget, settingsWithSelectedFirst(item))
                 }
             }
         }
         .padding(14)
         .background(SoftSurface(
-            stroke: selected ? RestPilotTheme.active.opacity(0.75) : RestPilotTheme.hairline,
+            stroke: selected ? tint.opacity(0.75) : RestPilotTheme.hairline,
             strokeWidth: selected ? 1.5 : 1
         ))
         .contentShape(Rectangle())
@@ -436,8 +670,13 @@ struct PreferencesView: View {
                     .font(.system(size: 11.5))
             }
             .foregroundStyle(RestPilotTheme.inkTertiary)
-            .frame(maxWidth: .infinity, minHeight: 56)
+            .frame(maxWidth: .infinity, minHeight: 54)
             .background(RestPilotTheme.fill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(style: StrokeStyle(lineWidth: 1, dash: [4, 4]))
+                    .foregroundStyle(RestPilotTheme.hairline)
+            )
             .onDrop(of: [UTType.fileURL], isTargeted: nil) { handleImageDrop($0, binding: binding, index: index) }
         }
     }
@@ -448,13 +687,16 @@ struct PreferencesView: View {
                 title: "休息画面背景",
                 footer: backgroundFooter
             ) {
-                segmentedRow("展示方式") {
-                    Picker("展示方式", selection: Binding(
-                        get: { settings.backgroundMode },
-                        set: { settings.backgroundMode = $0 }
-                    )) {
-                        ForEach(BackgroundMode.allCases) { Text($0.displayName).tag($0) }
-                    }
+                SettingsRow(title: "展示方式") {
+                    SoftSegmentedControl(
+                        options: BackgroundMode.allCases,
+                        selection: Binding(
+                            get: { settings.backgroundMode },
+                            set: { settings.backgroundMode = $0 }
+                        ),
+                        label: { $0.displayName }
+                    )
+                    .frame(width: 276)
                 }
 
                 if settings.backgroundMode != .none {
@@ -510,10 +752,13 @@ struct PreferencesView: View {
                 }
             }
             SettingsGroup(title: "休息画面") {
-                segmentedRow("背景样式") {
-                    Picker("背景样式", selection: $settings.overlayStyle) {
-                        ForEach(OverlayStyle.allCases) { Text($0.displayName).tag($0) }
-                    }
+                SettingsRow(title: "背景样式") {
+                    SoftSegmentedControl(
+                        options: OverlayStyle.allCases,
+                        selection: $settings.overlayStyle,
+                        label: { $0.displayName }
+                    )
+                    .frame(width: 276)
                 }
                 RowDivider()
                 SettingsRow(title: "在所有显示器显示", detail: "每块屏幕都会同步显示休息内容") {
@@ -539,7 +784,10 @@ struct PreferencesView: View {
                 sliderRow("图片大小", value: $settings.imageScale, in: 0.6...1.4)
                 RowDivider()
                 SettingsRow(title: "看看效果") {
-                    softButton("预览") { onPreview(.eye, settings) }
+                    HStack(spacing: 8) {
+                        softButton("预览休息") { onPreview(.break(.eye), settings) }
+                        softButton("预览喝水") { onPreview(.habit(BuiltInHabitID.water), settings) }
+                    }
                 }
             }
             SettingsGroup(title: "菜单栏与声音") {
@@ -573,16 +821,6 @@ struct PreferencesView: View {
         case .none: return nil
         case .fixed: return "每块显示器会按自身比例独立裁切，不会拉伸图片。"
         case .random: return "每次休息会从内置背景和自定义背景中随机选择。"
-        }
-    }
-
-    private func segmentedRow<P: View>(_ title: String, @ViewBuilder picker: () -> P) -> some View {
-        SettingsRow(title: title) {
-            picker()
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .controlSize(.regular)
-                .frame(width: 270)
         }
     }
 
@@ -635,6 +873,29 @@ struct PreferencesView: View {
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
+    private func targetTitle(_ target: ReminderTarget) -> String {
+        switch target {
+        case .break(let kind): return kind.displayName
+        case .habit(let id): return settings.habitConfig(id: id)?.title ?? "习惯提醒"
+        }
+    }
+
+    private func targetIcon(_ target: ReminderTarget) -> String? {
+        switch target {
+        case .break(.eye): return "eye"
+        case .break(.stand): return "figure.walk"
+        case .habit(let id): return settings.habitConfig(id: id)?.icon ?? "drop.fill"
+        }
+    }
+
+    private func targetTint(_ target: ReminderTarget) -> Color {
+        switch target {
+        case .break(.eye): return RestPilotTheme.active
+        case .break(.stand): return RestPilotTheme.stand
+        case .habit: return RestPilotTheme.water
+        }
+    }
+
     private func chooseBackground() {
         guard let path = ContentFileStore.chooseAndCopyBackground() else { return }
         settings.customBackgroundPath = path
@@ -652,15 +913,28 @@ struct PreferencesView: View {
     }
 
     private func addContent() {
-        let item = BreakContent(text: contentKind == .eye ? "看看远处，放松双眼" : "站起来活动一下")
-        if contentKind == .eye { settings.eyeContents.append(item) }
-        else { settings.standContents.append(item) }
+        let placeholder: String
+        switch contentTarget {
+        case .break(.eye): placeholder = "看看远处，放松双眼"
+        case .break(.stand): placeholder = "站起来活动一下"
+        case .habit: placeholder = "喝几口温水，给身体补补水"
+        }
+        let item = BreakContent(text: placeholder)
+        activeContentsBinding.wrappedValue.append(item)
         selectedContentID = item.id
     }
 
     private func restoreDefaultContents() {
-        if contentKind == .eye { settings.eyeContents = AppSettings.default.eyeContents }
-        else { settings.standContents = AppSettings.default.standContents }
+        switch contentTarget {
+        case .break(.eye):
+            settings.eyeContents = AppSettings.default.eyeContents
+        case .break(.stand):
+            settings.standContents = AppSettings.default.standContents
+        case .habit(let id):
+            if id == BuiltInHabitID.water {
+                settings.waterReminder.contents = HabitReminderConfig.defaultWater.contents
+            }
+        }
     }
 
     private func chooseImage(binding: Binding<[BreakContent]>, index: Int) {
@@ -669,8 +943,8 @@ struct PreferencesView: View {
     }
 
     private var selectedContent: BreakContent {
-        let values = contentKind == .eye ? settings.eyeContents : settings.standContents
-        return values.first { $0.id == selectedContentID } ?? values.first ?? BreakContent(text: "添加一条休息提示")
+        let values = activeContentsBinding.wrappedValue
+        return values.first { $0.id == selectedContentID } ?? values.first ?? BreakContent(text: "添加一条提示内容")
     }
 
     private func duplicateContent(binding: Binding<[BreakContent]>, index: Int) {
@@ -688,12 +962,20 @@ struct PreferencesView: View {
 
     private func settingsWithSelectedFirst(_ item: BreakContent) -> AppSettings {
         var copy = settings
-        if contentKind == .eye {
+        switch contentTarget {
+        case .break(.eye):
             copy.eyeContents.removeAll { $0.id == item.id }
             copy.eyeContents.insert(item, at: 0)
-        } else {
+        case .break(.stand):
             copy.standContents.removeAll { $0.id == item.id }
             copy.standContents.insert(item, at: 0)
+        case .habit(let id):
+            var list = copy.habitReminders
+            if let index = list.firstIndex(where: { $0.id == id }) {
+                list[index].contents.removeAll { $0.id == item.id }
+                list[index].contents.insert(item, at: 0)
+                copy.habitReminders = list
+            }
         }
         return copy
     }
@@ -733,18 +1015,41 @@ private struct ContentReorderDropDelegate: DropDelegate {
 }
 
 private struct InlineBreakPreview: View {
-    let kind: BreakKind
+    let target: ReminderTarget
     let content: BreakContent
     let settings: AppSettings
 
     var body: some View {
         let backgroundPath = settings.resolvedBackgroundPath()
         let usesLightText = backgroundPath != nil || settings.overlayStyle == .dimmed
-        ZStack {
-            OverlayBackground(settings: settings, backgroundPath: backgroundPath)
+        let isHabit: Bool = {
+            if case .habit = target { return true }
+            return false
+        }()
+        let tone: OverlayTone = isHabit ? .aqua : .warm
+        let chipTitle: String
+        let chipIcon: String
+        switch target {
+        case .break(let kind):
+            chipTitle = kind.displayName
+            chipIcon = kind == .eye ? "eye" : "figure.walk"
+        case .habit(let id):
+            let config = settings.habitConfig(id: id) ?? .defaultWater
+            chipTitle = config.title
+            chipIcon = config.icon
+        }
+
+        return ZStack {
+            OverlayBackground(settings: settings, backgroundPath: backgroundPath, tone: tone)
             BreakPresentationLayout {
                 VStack(spacing: 0) {
-                    BreakKindChip(title: kind.displayName, usesLightText: usesLightText, scale: 0.85)
+                    BreakKindChip(
+                        title: chipTitle,
+                        usesLightText: usesLightText,
+                        icon: chipIcon,
+                        accent: tone.lightAccent,
+                        scale: 0.85
+                    )
                     Text(content.text)
                         .font(.system(size: 19 * settings.textScale, weight: .semibold))
                         .multilineTextAlignment(.center)
@@ -753,12 +1058,27 @@ private struct InlineBreakPreview: View {
                         .padding(.top, 14)
                     if settings.showCountdown {
                         CountdownPill(
-                            time: formattedCountdown(settings.duration(for: kind)),
+                            time: formattedCountdown(settings.duration(for: target)),
                             progress: 0.7,
                             usesLightText: usesLightText,
+                            accent: tone.lightAccent,
                             scale: 0.7 * settings.textScale
                         )
                         .padding(.top, 18)
+                    }
+                    if isHabit {
+                        let water = settings.waterReminder
+                        if water.dailyGoal > 0 {
+                            HydrationProgressTrack(
+                                current: min(water.defaultAmount * 3, water.dailyGoal),
+                                goal: water.dailyGoal,
+                                tint: usesLightText ? Color.white.opacity(0.9) : tone.lightAccent,
+                                track: usesLightText ? Color.white.opacity(0.24) : RestPilotTheme.overlayInk.opacity(0.10),
+                                height: 5
+                            )
+                            .frame(maxWidth: 150)
+                            .padding(.top, 14)
+                        }
                     }
                     if let path = content.imagePath, let image = NSImage(contentsOfFile: path) {
                         Image(nsImage: image).resizable().scaledToFit()
@@ -770,15 +1090,15 @@ private struct InlineBreakPreview: View {
                 .frame(maxWidth: .infinity)
 
                 ViewThatFits(in: .horizontal) {
-                    previewActions(usesLightText: usesLightText, stacksVertically: false)
-                    previewActions(usesLightText: usesLightText, stacksVertically: true)
+                    previewActions(usesLightText: usesLightText, isHabit: isHabit, stacksVertically: false)
+                    previewActions(usesLightText: usesLightText, isHabit: isHabit, stacksVertically: true)
                 }
                 .allowsHitTesting(false)
             }
             .padding(.horizontal, 16)
         }
         .frame(maxWidth: .infinity)
-        .frame(height: 340)
+        .frame(height: 344)
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
@@ -793,12 +1113,24 @@ private struct InlineBreakPreview: View {
 
     private func previewActions(
         usesLightText: Bool,
+        isHabit: Bool,
         stacksVertically: Bool
     ) -> some View {
         OverlayActionRow(
             usesLightText: usesLightText,
             controlSize: .compact,
-            snoozeAction: {},
+            primaryAction: isHabit
+                ? OverlayPrimaryAction(
+                    title: "喝好了 · +\(settings.waterReminder.defaultAmount) ml",
+                    icon: "drop.fill",
+                    tint: RestPilotTheme.overlayWaterAccent,
+                    keycap: nil,
+                    isDisabled: false,
+                    action: {}
+                )
+                : nil,
+            snoozeTitle: isHabit ? "延后 10 分钟" : "延后 5 分钟",
+            snoozeAction: isHabit ? nil : {},
             secondaryTitle: settings.showSkipButton ? "跳过" : nil,
             secondaryAction: settings.showSkipButton ? {} : nil,
             enablesEscapeShortcut: false,

@@ -1,6 +1,15 @@
 import AppKit
 import SwiftUI
 
+enum OverlayTone: Sendable {
+    case warm
+    case aqua
+
+    var lightAccent: Color {
+        self == .warm ? RestPilotTheme.overlayAccent : RestPilotTheme.overlayWaterAccent
+    }
+}
+
 @MainActor
 final class InteractiveOverlayPanel: NSPanel {
     override var canBecomeKey: Bool { true }
@@ -62,19 +71,50 @@ final class OverlayController {
         }
     }
 
+    func showHabit(engine: ScheduleEngine, settings: AppSettings) {
+        guard let session = engine.activeHabitSession() else { return }
+        cancelPreviewTimeout()
+        previewDismissHandler = nil
+        self.engine = engine
+        self.settings = settings
+        backgroundPath = settings.resolvedBackgroundPath()
+        isPreview = false
+        present(settings: settings) {
+            AnyView(HabitOverlayView(
+                session: session,
+                engine: engine,
+                settings: settings,
+                backgroundPath: self.backgroundPath
+            ))
+        }
+    }
+
     func showPreview(kind: BreakKind, settings: AppSettings, onDismiss: (() -> Void)? = nil) {
+        showPreview(target: .break(kind), settings: settings, onDismiss: onDismiss)
+    }
+
+    func showPreview(target: ReminderTarget, settings: AppSettings, onDismiss: (() -> Void)? = nil) {
         cancelPreviewTimeout()
         previewDismissHandler = onDismiss
         self.settings = settings
         self.engine = nil
         backgroundPath = settings.resolvedBackgroundPath()
         isPreview = true
-        let duration = settings.duration(for: kind)
+        let duration = settings.duration(for: target)
         let deadline = Date().addingTimeInterval(duration)
-        let content = settings.contents(for: kind).first ?? BreakContent(text: kind == .eye ? "看看远处，放松双眼" : "站起来活动一下")
+        let content: BreakContent
+        switch target {
+        case .break(let kind):
+            content = settings.contents(for: kind).first
+                ?? BreakContent(text: kind == .eye ? "看看远处，放松双眼" : "站起来活动一下")
+        case .habit(let id):
+            let config = settings.habitConfig(id: id) ?? .defaultWater
+            content = config.enabledContents().first
+                ?? BreakContent(text: "喝几口温水，给身体补补水")
+        }
         present(settings: settings) { [weak self] in
             AnyView(PreviewOverlayView(
-                kind: kind,
+                target: target,
                 content: content,
                 settings: settings,
                 backgroundPath: self?.backgroundPath,
@@ -91,14 +131,25 @@ final class OverlayController {
     }
 
     func rebuild() {
-        guard let engine, let session = engine.activeBreakSession() else { return }
-        present(settings: settings) {
-            AnyView(BreakOverlayView(
-                session: session,
-                engine: engine,
-                settings: self.settings,
-                backgroundPath: self.backgroundPath
-            ))
+        guard let engine else { return }
+        if let session = engine.activeBreakSession() {
+            present(settings: settings) {
+                AnyView(BreakOverlayView(
+                    session: session,
+                    engine: engine,
+                    settings: self.settings,
+                    backgroundPath: self.backgroundPath
+                ))
+            }
+        } else if let session = engine.activeHabitSession() {
+            present(settings: settings) {
+                AnyView(HabitOverlayView(
+                    session: session,
+                    engine: engine,
+                    settings: self.settings,
+                    backgroundPath: self.backgroundPath
+                ))
+            }
         }
     }
 
@@ -215,6 +266,7 @@ final class OverlayController {
 struct OverlayBackground: View {
     let settings: AppSettings
     let backgroundPath: String?
+    var tone: OverlayTone = .warm
     @State private var ambientExpanded = false
 
     var body: some View {
@@ -265,18 +317,23 @@ struct OverlayBackground: View {
     @ViewBuilder private var fallbackBackground: some View {
         switch settings.overlayStyle {
         case .softGradient:
-            calmLightBackground
+            if tone == .aqua {
+                calmAquaBackground
+            } else {
+                calmLightBackground
+            }
         case .frosted:
             Rectangle().fill(.thickMaterial)
-            Color(red: 0.965, green: 0.958, blue: 0.94)
+            (tone == .aqua
+                ? Color(red: 0.935, green: 0.965, blue: 0.985)
+                : Color(red: 0.965, green: 0.958, blue: 0.94))
                 .opacity(0.56 + settings.overlayOpacity * 0.30)
         case .dimmed:
             Color.black.opacity(max(0.68, settings.overlayOpacity))
         }
     }
 
-    /// Cream paper with faint peach, sage and sky washes. Every tone stays
-    /// very light so the blends never turn muddy.
+    /// Cream paper with faint peach, sage and sky washes.
     private var calmLightBackground: some View {
         let wash = 0.55 + settings.overlayOpacity * 0.45
         return ZStack {
@@ -307,6 +364,38 @@ struct OverlayBackground: View {
             )
         }
     }
+
+    /// Soft alabaster paper with gentle cerulean, mist and seafoam washes for hydration.
+    private var calmAquaBackground: some View {
+        let wash = 0.55 + settings.overlayOpacity * 0.45
+        return ZStack {
+            Color(red: 0.945, green: 0.968, blue: 0.982)
+            EllipticalGradient(
+                colors: [Color(red: 0.72, green: 0.89, blue: 0.98).opacity(0.90 * wash), Color(red: 0.72, green: 0.89, blue: 0.98).opacity(0)],
+                center: UnitPoint(x: 0.12, y: 0.08),
+                startRadiusFraction: 0,
+                endRadiusFraction: 0.64
+            )
+            EllipticalGradient(
+                colors: [Color(red: 0.78, green: 0.94, blue: 0.89).opacity(0.82 * wash), Color(red: 0.78, green: 0.94, blue: 0.89).opacity(0)],
+                center: UnitPoint(x: 0.92, y: 0.95),
+                startRadiusFraction: 0,
+                endRadiusFraction: 0.60
+            )
+            EllipticalGradient(
+                colors: [Color(red: 0.85, green: 0.91, blue: 0.99).opacity(0.75 * wash), Color(red: 0.85, green: 0.91, blue: 0.99).opacity(0)],
+                center: UnitPoint(x: 0.95, y: 0.06),
+                startRadiusFraction: 0,
+                endRadiusFraction: 0.50
+            )
+            EllipticalGradient(
+                colors: [Color(red: 0.96, green: 0.94, blue: 0.88).opacity(0.65 * wash), Color(red: 0.96, green: 0.94, blue: 0.88).opacity(0)],
+                center: UnitPoint(x: 0.05, y: 0.96),
+                startRadiusFraction: 0,
+                endRadiusFraction: 0.44
+            )
+        }
+    }
 }
 
 enum OverlayActionControlSize {
@@ -317,33 +406,44 @@ enum OverlayActionControlSize {
     var keycapFontSize: CGFloat { self == .regular ? 11 : 10 }
     var height: CGFloat { self == .regular ? 44 : 34 }
     var horizontalPadding: CGFloat { self == .regular ? 20 : 14 }
-    var contentSpacing: CGFloat { self == .regular ? 10 : 7 }
+    var contentSpacing: CGFloat { self == .regular ? 9 : 6 }
     var actionSpacing: CGFloat { self == .regular ? 10 : 8 }
 }
 
-/// Pill used at the bottom of the break screen. The raised variant is a white
-/// pill for the gentler choice; the quiet one is bare text so leaving the
-/// break never looks like the main thing to do.
+/// Pill used at the bottom of the break screen.
 struct OverlayActionLabel: View {
     let title: String
     let usesLightText: Bool
+    var icon: String? = nil
     var raised = false
+    var emphasizedTint: Color? = nil
     var keycap: String? = nil
     var controlSize: OverlayActionControlSize = .regular
 
     var body: some View {
         HStack(spacing: controlSize.contentSpacing) {
+            if let icon {
+                Image(systemName: icon)
+                    .font(.system(size: controlSize.fontSize - 1, weight: .semibold))
+            }
             Text(title)
-                .font(.system(size: controlSize.fontSize, weight: .medium))
+                .font(.system(size: controlSize.fontSize, weight: emphasizedTint != nil ? .semibold : .medium))
                 .lineLimit(1)
                 .fixedSize()
             if let keycap {
-                Text(keycap)
-                    .font(.system(size: controlSize.keycapFontSize, weight: .medium, design: .rounded))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(keycapFill, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-                    .opacity(0.8)
+                Group {
+                    if keycap == "return" {
+                        Image(systemName: "return")
+                            .font(.system(size: controlSize.keycapFontSize, weight: .semibold))
+                    } else {
+                        Text(keycap)
+                            .font(.system(size: controlSize.keycapFontSize, weight: .medium, design: .rounded))
+                    }
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2.5)
+                .background(keycapFill, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                .opacity(0.92)
             }
         }
         .foregroundStyle(labelColor)
@@ -353,8 +453,8 @@ struct OverlayActionLabel: View {
             Capsule()
                 .fill(fillColor)
                 .shadow(
-                    color: raised && !usesLightText ? Color(red: 0.36, green: 0.29, blue: 0.2).opacity(0.10) : .clear,
-                    radius: 12,
+                    color: shadowColor,
+                    radius: 14,
                     y: 4
                 )
         )
@@ -363,36 +463,58 @@ struct OverlayActionLabel: View {
     }
 
     private var labelColor: Color {
+        if emphasizedTint != nil { return .white }
         if usesLightText { return .white.opacity(raised ? 0.96 : 0.82) }
         return RestPilotTheme.overlayInk.opacity(raised ? 0.92 : 0.58)
     }
 
     private var fillColor: Color {
+        if let emphasizedTint { return emphasizedTint }
         guard raised else { return .clear }
         return usesLightText ? .black.opacity(0.24) : .white
     }
 
+    private var shadowColor: Color {
+        if let emphasizedTint { return emphasizedTint.opacity(0.28) }
+        guard raised && !usesLightText else { return .clear }
+        return Color(red: 0.36, green: 0.29, blue: 0.2).opacity(0.10)
+    }
+
     private var strokeColor: Color {
+        if emphasizedTint != nil { return .white.opacity(0.18) }
         guard raised else { return .clear }
         return usesLightText ? .white.opacity(0.30) : RestPilotTheme.overlayInk.opacity(0.07)
     }
 
     private var keycapFill: Color {
-        usesLightText ? .white.opacity(0.18) : RestPilotTheme.overlayInk.opacity(0.07)
+        if emphasizedTint != nil { return .white.opacity(0.22) }
+        return usesLightText ? .white.opacity(0.18) : RestPilotTheme.overlayInk.opacity(0.07)
     }
 }
 
 struct OverlayButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .opacity(configuration.isPressed ? 0.66 : 1)
+            .opacity(configuration.isPressed ? 0.72 : 1)
+            .scaleEffect(configuration.isPressed ? 0.98 : 1)
             .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
     }
+}
+
+struct OverlayPrimaryAction {
+    let title: String
+    let icon: String?
+    let tint: Color?
+    let keycap: String?
+    let isDisabled: Bool
+    let action: () -> Void
 }
 
 struct OverlayActionRow: View {
     let usesLightText: Bool
     let controlSize: OverlayActionControlSize
+    var primaryAction: OverlayPrimaryAction? = nil
+    var snoozeTitle: String = "延后 5 分钟"
     let snoozeAction: (() -> Void)?
     let secondaryTitle: String?
     let secondaryAction: (() -> Void)?
@@ -410,10 +532,32 @@ struct OverlayActionRow: View {
 
     @ViewBuilder
     private var actionButtons: some View {
+        if let primaryAction {
+            let button = Button(action: primaryAction.action) {
+                OverlayActionLabel(
+                    title: primaryAction.title,
+                    usesLightText: usesLightText,
+                    icon: primaryAction.icon,
+                    raised: true,
+                    emphasizedTint: primaryAction.tint,
+                    keycap: primaryAction.keycap,
+                    controlSize: controlSize
+                )
+            }
+            .buttonStyle(OverlayButtonStyle())
+            .disabled(primaryAction.isDisabled)
+
+            if primaryAction.keycap == "return" && !primaryAction.isDisabled {
+                button.keyboardShortcut(.return, modifiers: [])
+            } else {
+                button
+            }
+        }
+
         if let snoozeAction {
             Button(action: snoozeAction) {
                 OverlayActionLabel(
-                    title: "延后 5 分钟",
+                    title: snoozeTitle,
                     usesLightText: usesLightText,
                     raised: true,
                     controlSize: controlSize
@@ -436,9 +580,9 @@ struct OverlayActionRow: View {
             OverlayActionLabel(
                 title: title,
                 usesLightText: usesLightText,
-                // Without a snooze pill next to it this is the only control,
+                // Without a raised pill next to it this is the only control,
                 // so it takes the raised look.
-                raised: snoozeAction == nil,
+                raised: snoozeAction == nil && primaryAction == nil,
                 keycap: enablesEscapeShortcut ? "esc" : nil,
                 controlSize: controlSize
             )
@@ -566,6 +710,7 @@ struct CountdownPill: View {
     let time: String
     let progress: Double
     let usesLightText: Bool
+    var accent: Color = RestPilotTheme.overlayAccent
     var scale: CGFloat = 1
 
     var body: some View {
@@ -573,7 +718,7 @@ struct CountdownPill: View {
             ProgressRing(
                 progress: progress,
                 lineWidth: 3.2 * scale,
-                tint: usesLightText ? .white : RestPilotTheme.overlayAccent,
+                tint: usesLightText ? .white : accent,
                 track: usesLightText ? .white.opacity(0.28) : RestPilotTheme.overlayInk.opacity(0.09)
             )
             .frame(width: 22 * scale, height: 22 * scale)
@@ -588,7 +733,7 @@ struct CountdownPill: View {
             Capsule()
                 .fill(usesLightText ? Color.black.opacity(0.24) : Color.white)
                 .shadow(
-                    color: usesLightText ? .clear : Color(red: 0.36, green: 0.29, blue: 0.2).opacity(0.12),
+                    color: usesLightText ? .clear : Color(red: 0.36, green: 0.29, blue: 0.2).opacity(0.11),
                     radius: 18 * scale,
                     y: 6 * scale
                 )
@@ -606,18 +751,26 @@ struct CountdownPill: View {
 struct BreakKindChip: View {
     let title: String
     let usesLightText: Bool
+    var icon: String? = nil
+    var accent: Color = RestPilotTheme.overlayAccent
     var scale: CGFloat = 1
 
     var body: some View {
         HStack(spacing: 7 * scale) {
-            Circle()
-                .fill(usesLightText ? Color.white : RestPilotTheme.overlayAccent)
-                .frame(width: 6 * scale, height: 6 * scale)
+            if let icon {
+                Image(systemName: icon)
+                    .font(.system(size: 11 * scale, weight: .semibold))
+                    .foregroundStyle(usesLightText ? Color.white : accent)
+            } else {
+                Circle()
+                    .fill(usesLightText ? Color.white : accent)
+                    .frame(width: 6 * scale, height: 6 * scale)
+            }
             Text(title)
                 .font(.system(size: 13 * scale, weight: .medium))
         }
-        .padding(.horizontal, 12 * scale)
-        .frame(height: 28 * scale)
+        .padding(.horizontal, 13 * scale)
+        .frame(height: 30 * scale)
         .background(
             usesLightText ? Color.black.opacity(0.22) : RestPilotTheme.overlayInk.opacity(0.055),
             in: Capsule()
@@ -625,8 +778,129 @@ struct BreakKindChip: View {
     }
 }
 
+struct OverlayCupSelectorConfig {
+    let prompt: String?
+    let presets: [HabitMeasurePreset]
+    let unit: String
+    /// When set, tapping a cup selects it (standalone water overlay). When nil,
+    /// tapping a cup immediately logs that amount (merged break overlay).
+    let selectedPresetID: UUID?
+    let completedSummary: String?
+    let onSelect: (HabitMeasurePreset) -> Void
+}
+
+private struct OverlayCupSelectorView: View {
+    let config: OverlayCupSelectorConfig
+    let usesLightText: Bool
+
+    var body: some View {
+        if let completedSummary = config.completedSummary {
+            HStack(spacing: 7) {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(usesLightText ? Color.white : RestPilotTheme.stand)
+                Text(completedSummary)
+                    .font(.system(size: 13.5, weight: .medium))
+            }
+            .padding(.horizontal, 16)
+            .frame(height: 38)
+            .background(
+                usesLightText ? Color.black.opacity(0.24) : RestPilotTheme.standSurface,
+                in: Capsule()
+            )
+            .overlay(
+                Capsule().stroke(
+                    usesLightText ? Color.white.opacity(0.24) : RestPilotTheme.stand.opacity(0.25),
+                    lineWidth: 1
+                )
+            )
+        } else {
+            let maxAmount = Double(config.presets.map(\.amount).max() ?? 500)
+            VStack(spacing: 10) {
+                if let prompt = config.prompt {
+                    Text(prompt)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .opacity(usesLightText ? 0.85 : 0.62)
+                }
+                HStack(spacing: 10) {
+                    ForEach(config.presets) { preset in
+                        let isSelected = config.selectedPresetID == preset.id
+                        let fillRatio = Double(preset.amount) / max(1, maxAmount)
+                        let name = preset.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                        Button {
+                            config.onSelect(preset)
+                        } label: {
+                            HStack(spacing: 8) {
+                                WaterCupGlyph(
+                                    fillFraction: fillRatio,
+                                    tint: usesLightText ? .white : RestPilotTheme.overlayWaterAccent,
+                                    stroke: cupStroke(selected: isSelected),
+                                    width: 14,
+                                    height: 17
+                                )
+                                VStack(alignment: .leading, spacing: 1) {
+                                    if !name.isEmpty {
+                                        Text(name)
+                                            .font(.system(size: 11, weight: .medium))
+                                            .opacity(usesLightText ? 0.82 : 0.65)
+                                            .lineLimit(1)
+                                    }
+                                    Text("\(preset.amount) \(config.unit)")
+                                        .font(.system(size: 13, weight: isSelected ? .semibold : .medium, design: .rounded))
+                                        .monospacedDigit()
+                                        .lineLimit(1)
+                                }
+                            }
+                            .padding(.horizontal, 15)
+                            .frame(height: 44)
+                            .background(cupFill(selected: isSelected), in: Capsule())
+                            .overlay(
+                                Capsule().stroke(
+                                    cupBorder(selected: isSelected),
+                                    lineWidth: isSelected ? 1.5 : 1
+                                )
+                            )
+                            .shadow(
+                                color: isSelected && !usesLightText ? RestPilotTheme.overlayWaterAccent.opacity(0.16) : .clear,
+                                radius: 10,
+                                y: 3
+                            )
+                            .contentShape(Capsule())
+                        }
+                        .buttonStyle(OverlayButtonStyle())
+                    }
+                }
+            }
+        }
+    }
+
+    private func cupFill(selected: Bool) -> Color {
+        if usesLightText {
+            return selected ? Color.white.opacity(0.24) : Color.black.opacity(0.20)
+        }
+        return selected ? Color.white : Color.white.opacity(0.68)
+    }
+
+    private func cupBorder(selected: Bool) -> Color {
+        if usesLightText {
+            return selected ? Color.white.opacity(0.75) : Color.white.opacity(0.22)
+        }
+        return selected ? RestPilotTheme.overlayWaterAccent : RestPilotTheme.overlayInk.opacity(0.08)
+    }
+
+    private func cupStroke(selected: Bool) -> Color {
+        if usesLightText {
+            return selected ? .white : .white.opacity(0.75)
+        }
+        return selected ? RestPilotTheme.overlayWaterAccent : RestPilotTheme.overlayInk.opacity(0.45)
+    }
+}
+
 struct BreakPresentation: View {
     let eyebrow: String
+    var eyebrowIcon: String? = nil
+    var secondaryChip: (title: String, icon: String, accent: Color)? = nil
+    var tone: OverlayTone = .warm
     let time: String
     /// Share of the break still remaining, drawn as the countdown ring.
     var progress: Double = 1
@@ -634,6 +908,10 @@ struct BreakPresentation: View {
     let settings: AppSettings
     let hasBackgroundImage: Bool
     let reminderMessage: String?
+    var goalProgress: (current: Int, goal: Int)? = nil
+    var cupSelector: OverlayCupSelectorConfig? = nil
+    var primaryAction: OverlayPrimaryAction? = nil
+    var snoozeTitle: String = "延后 5 分钟"
     let snoozeAction: (() -> Void)?
     let secondaryTitle: String?
     let secondaryAction: (() -> Void)?
@@ -641,9 +919,25 @@ struct BreakPresentation: View {
 
     var body: some View {
         let usesLightText = hasBackgroundImage || settings.overlayStyle == .dimmed
+        let accent = tone.lightAccent
         BreakPresentationLayout {
             VStack(spacing: 0) {
-                BreakKindChip(title: eyebrow, usesLightText: usesLightText)
+                HStack(spacing: 8) {
+                    BreakKindChip(
+                        title: eyebrow,
+                        usesLightText: usesLightText,
+                        icon: eyebrowIcon,
+                        accent: accent
+                    )
+                    if let secondaryChip {
+                        BreakKindChip(
+                            title: secondaryChip.title,
+                            usesLightText: usesLightText,
+                            icon: secondaryChip.icon,
+                            accent: secondaryChip.accent
+                        )
+                    }
+                }
                 Text(content.text)
                     .font(.system(size: 48 * settings.textScale, weight: .semibold))
                     .tracking(-0.4)
@@ -657,15 +951,31 @@ struct BreakPresentation: View {
                         time: time,
                         progress: progress,
                         usesLightText: usesLightText,
+                        accent: accent,
                         scale: settings.textScale
                     )
                     .padding(.top, 36)
                 }
+                if let goalProgress, goalProgress.goal > 0 {
+                    HydrationProgressTrack(
+                        current: goalProgress.current,
+                        goal: goalProgress.goal,
+                        tint: usesLightText ? Color.white.opacity(0.92) : accent,
+                        track: usesLightText ? Color.white.opacity(0.22) : RestPilotTheme.overlayInk.opacity(0.10),
+                        height: 6
+                    )
+                    .frame(maxWidth: 260)
+                    .padding(.top, 22)
+                }
                 if let reminderMessage {
                     Text(reminderMessage)
                         .font(.system(size: 14))
-                        .opacity(usesLightText ? 0.9 : 0.6)
+                        .opacity(usesLightText ? 0.9 : 0.62)
                         .shadow(color: .black.opacity(hasBackgroundImage ? 0.35 : 0), radius: 8, y: 1)
+                        .padding(.top, goalProgress != nil ? 11 : 22)
+                }
+                if let cupSelector {
+                    OverlayCupSelectorView(config: cupSelector, usesLightText: usesLightText)
                         .padding(.top, 22)
                 }
                 if let path = content.imagePath, let image = NSImage(contentsOfFile: path) {
@@ -674,15 +984,17 @@ struct BreakPresentation: View {
                         .scaledToFit()
                         .frame(maxWidth: 440 * settings.imageScale, maxHeight: 240 * settings.imageScale)
                         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                        .padding(.top, 32)
+                        .padding(.top, 28)
                 }
             }
             .frame(maxWidth: 1100)
 
-            if snoozeAction != nil || secondaryAction != nil {
+            if primaryAction != nil || snoozeAction != nil || secondaryAction != nil {
                 OverlayActionRow(
                     usesLightText: usesLightText,
                     controlSize: .regular,
+                    primaryAction: primaryAction,
+                    snoozeTitle: snoozeTitle,
                     snoozeAction: snoozeAction,
                     secondaryTitle: secondaryTitle,
                     secondaryAction: secondaryAction,
@@ -706,18 +1018,56 @@ private struct BreakOverlayView: View {
     let settings: AppSettings
     let backgroundPath: String?
     @State private var now = Date()
+    @State private var recordedWaterAmount: Int?
 
     var body: some View {
+        let attachedHabit = session.attachedHabits.first
+        let habitCompleted = attachedHabit.map { engine.isAttachedHabitCompleted($0.id) } ?? false
+        let habitTotal = attachedHabit.map { engine.todayHabitTotal(for: $0.id, now: now) } ?? 0
+
         ZStack {
-            OverlayBackground(settings: settings, backgroundPath: backgroundPath)
+            OverlayBackground(settings: settings, backgroundPath: backgroundPath, tone: .warm)
             BreakPresentation(
                 eyebrow: session.kind.displayName,
+                eyebrowIcon: session.kind == .eye ? "eye" : "figure.walk",
+                secondaryChip: attachedHabit.map { habit in
+                    (title: habit.title, icon: habit.icon, accent: RestPilotTheme.overlayWaterAccent)
+                },
+                tone: .warm,
                 time: formattedCountdown(remaining),
                 progress: totalDuration > 0 ? remaining / totalDuration : 1,
                 content: session.content,
                 settings: settings,
                 hasBackgroundImage: backgroundPath != nil,
                 reminderMessage: reminderMessage,
+                cupSelector: attachedHabit.map { habit in
+                    let summary: String?
+                    if habitCompleted {
+                        let logged = recordedWaterAmount ?? habit.defaultAmount
+                        let progress = habit.dailyGoal > 0
+                            ? "今日 \(habitTotal) / \(habit.dailyGoal) \(habit.unit)"
+                            : "今日 \(habitTotal) \(habit.unit)"
+                        summary = "已补水 +\(logged) \(habit.unit) · \(progress)"
+                    } else {
+                        summary = nil
+                    }
+                    let prompt = habit.dailyGoal > 0
+                        ? "顺手记一下这次喝了多少（今日 \(habitTotal) / \(habit.dailyGoal) \(habit.unit)）"
+                        : "顺手记一下这次喝了多少"
+                    return OverlayCupSelectorConfig(
+                        prompt: prompt,
+                        presets: habit.resolvedPresets,
+                        unit: habit.unit,
+                        selectedPresetID: nil,
+                        completedSummary: summary,
+                        onSelect: { preset in
+                            recordedWaterAmount = preset.amount
+                            engine.recordHabitCompletion(habit.id, amount: preset.amount)
+                            now = Date()
+                        }
+                    )
+                },
+                snoozeTitle: "延后 5 分钟",
                 snoozeAction: session.allowsSnooze
                     ? { engine.snoozeCurrentBreak(minutes: 5) }
                     : nil,
@@ -772,26 +1122,149 @@ private struct BreakOverlayView: View {
     }
 }
 
+private struct HabitOverlayView: View {
+    let session: HabitOverlaySession
+    let engine: ScheduleEngine
+    let settings: AppSettings
+    let backgroundPath: String?
+    @State private var now = Date()
+    @State private var selectedPresetID: UUID
+
+    init(
+        session: HabitOverlaySession,
+        engine: ScheduleEngine,
+        settings: AppSettings,
+        backgroundPath: String?
+    ) {
+        self.session = session
+        self.engine = engine
+        self.settings = settings
+        self.backgroundPath = backgroundPath
+        _selectedPresetID = State(initialValue: session.config.defaultPreset.id)
+    }
+
+    var body: some View {
+        let presets = session.config.resolvedPresets
+        let selectedPreset = presets.first { $0.id == selectedPresetID } ?? session.config.defaultPreset
+        let total = engine.todayHabitTotal(for: session.config.id, now: now)
+        let goal = session.config.dailyGoal
+        let progressText = goal > 0
+            ? "今日已喝 \(total) / \(goal) \(session.config.unit)"
+            : "今日已喝 \(total) \(session.config.unit)"
+
+        ZStack {
+            OverlayBackground(settings: settings, backgroundPath: backgroundPath, tone: .aqua)
+            BreakPresentation(
+                eyebrow: session.config.title,
+                eyebrowIcon: session.config.icon,
+                tone: .aqua,
+                time: formattedCountdown(remaining),
+                progress: totalDuration > 0 ? remaining / totalDuration : 1,
+                content: session.content,
+                settings: settings,
+                hasBackgroundImage: backgroundPath != nil,
+                reminderMessage: progressText,
+                goalProgress: goal > 0 ? (current: total, goal: goal) : nil,
+                cupSelector: OverlayCupSelectorConfig(
+                    prompt: "选一下这次用的水杯",
+                    presets: presets,
+                    unit: session.config.unit,
+                    selectedPresetID: selectedPreset.id,
+                    completedSummary: nil,
+                    onSelect: { selectedPresetID = $0.id }
+                ),
+                primaryAction: OverlayPrimaryAction(
+                    title: "喝好了 · +\(selectedPreset.amount) \(session.config.unit)",
+                    icon: session.config.icon,
+                    tint: RestPilotTheme.overlayWaterAccent,
+                    keycap: "return",
+                    isDisabled: false,
+                    action: { engine.recordHabitCompletion(session.config.id, amount: selectedPreset.amount) }
+                ),
+                snoozeTitle: "延后 \(HabitCoalescePolicy.snoozeMinutes) 分钟",
+                snoozeAction: session.allowsSnooze
+                    ? { engine.snoozeActiveHabitBreak(minutes: HabitCoalescePolicy.snoozeMinutes) }
+                    : nil,
+                secondaryTitle: session.source == .manual ? "关闭" : (settings.showSkipButton ? "跳过" : nil),
+                secondaryAction: session.source == .manual || settings.showSkipButton
+                    ? { engine.skipActiveHabitBreak() }
+                    : nil,
+                enablesEscapeShortcut: true
+            )
+        }
+        .ignoresSafeArea()
+        .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { now = $0 }
+    }
+
+    private var remaining: TimeInterval {
+        engine.remaining(for: session.id, now: now)
+    }
+
+    private var totalDuration: TimeInterval {
+        engine.viewState(now: now).duration
+    }
+}
+
 private struct PreviewOverlayView: View {
-    let kind: BreakKind
+    let target: ReminderTarget
     let content: BreakContent
     let settings: AppSettings
     let backgroundPath: String?
     let deadline: Date
     let close: () -> Void
     @State private var now = Date()
+    @State private var previewSelectedPresetID: UUID?
 
     var body: some View {
-        ZStack {
-            OverlayBackground(settings: settings, backgroundPath: backgroundPath)
+        let isHabit: Bool = {
+            if case .habit = target { return true }
+            return false
+        }()
+        let tone: OverlayTone = isHabit ? .aqua : .warm
+        let label: String
+        let icon: String
+        let habitConfig: HabitReminderConfig?
+        switch target {
+        case .break(let kind):
+            label = "预览 · \(kind.displayName)"
+            icon = kind == .eye ? "eye" : "figure.walk"
+            habitConfig = nil
+        case .habit(let id):
+            let config = settings.habitConfig(id: id) ?? .defaultWater
+            label = "预览 · \(config.title)"
+            icon = config.icon
+            habitConfig = config
+        }
+        let sampleTotal = habitConfig.map { min($0.defaultAmount * 3, $0.dailyGoal) } ?? 0
+        let selectedPresetID = previewSelectedPresetID ?? habitConfig?.defaultPreset.id
+
+        return ZStack {
+            OverlayBackground(settings: settings, backgroundPath: backgroundPath, tone: tone)
             BreakPresentation(
-                eyebrow: "预览 · \(kind.displayName)",
+                eyebrow: label,
+                eyebrowIcon: icon,
+                tone: tone,
                 time: formattedCountdown(deadline.timeIntervalSince(now)),
-                progress: max(0, deadline.timeIntervalSince(now)) / max(1, settings.duration(for: kind)),
+                progress: max(0, deadline.timeIntervalSince(now)) / max(1, settings.duration(for: target)),
                 content: content,
                 settings: settings,
                 hasBackgroundImage: backgroundPath != nil,
-                reminderMessage: nil,
+                reminderMessage: habitConfig.flatMap { config in
+                    config.dailyGoal > 0 ? "今日已喝 \(sampleTotal) / \(config.dailyGoal) \(config.unit)" : nil
+                },
+                goalProgress: habitConfig.flatMap { config in
+                    config.dailyGoal > 0 ? (current: sampleTotal, goal: config.dailyGoal) : nil
+                },
+                cupSelector: habitConfig.map { config in
+                    OverlayCupSelectorConfig(
+                        prompt: "选一下这次用的水杯",
+                        presets: config.resolvedPresets,
+                        unit: config.unit,
+                        selectedPresetID: selectedPresetID,
+                        completedSummary: nil,
+                        onSelect: { previewSelectedPresetID = $0.id }
+                    )
+                },
                 snoozeAction: nil,
                 secondaryTitle: "关闭预览",
                 secondaryAction: close

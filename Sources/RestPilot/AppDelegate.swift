@@ -36,7 +36,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ScheduleEngineDelegate
             switch self.engine.snapshot.phase {
             case .working, .snoozed:
                 self.engine.setPaused(idle, reason: .idle)
-            case .resting, .stopped:
+            case .resting, .habitResting, .stopped:
                 if !idle {
                     self.engine.setPaused(false, reason: .idle)
                 }
@@ -48,20 +48,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ScheduleEngineDelegate
         }
         monitors.onSleepChanged = { [weak self] sleeping in self?.engine.setPaused(sleeping, reason: .systemSleeping) }
         monitors.onDisplaysChanged = { [weak self] in
-            guard let self, case .resting = self.engine.snapshot.phase else { return }
-            self.overlays.show(engine: self.engine, settings: self.settings)
+            guard let self else { return }
+            switch self.engine.snapshot.phase {
+            case .resting:
+                self.overlays.show(engine: self.engine, settings: self.settings)
+            case .habitResting:
+                self.overlays.showHabit(engine: self.engine, settings: self.settings)
+            case .working, .snoozed, .stopped:
+                break
+            }
         }
         engine.clearTransientPauseReasons()
         monitors.start()
         engine.start()
-        if case .resting = engine.snapshot.phase {
+        switch engine.snapshot.phase {
+        case .resting:
             overlays.show(engine: engine, settings: settings)
+        case .habitResting:
+            overlays.showHabit(engine: engine, settings: settings)
+        case .working, .snoozed, .stopped:
+            break
         }
         if CommandLine.arguments.contains("--show-settings") {
             openPreferences()
         }
         if CommandLine.arguments.contains("--preview-eye") {
-            overlays.showPreview(kind: .eye, settings: settings)
+            overlays.showPreview(target: .break(.eye), settings: settings)
+        }
+        if CommandLine.arguments.contains("--preview-water") {
+            overlays.showPreview(target: .habit(BuiltInHabitID.water), settings: settings)
         }
     }
 
@@ -99,10 +114,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ScheduleEngineDelegate
             let view = PreferencesView(
                 settings: settings,
                 onSave: { [weak self] value in self?.applySettings(value) },
-                onPreview: { [weak self] kind, value in
+                onPreview: { [weak self] (target: ReminderTarget, value: AppSettings) in
                     guard let self else { return }
                     let shouldRestorePreferences = self.preferencesWindow?.isVisible == true
-                    self.overlays.showPreview(kind: kind, settings: value) { [weak self] in
+                    self.overlays.showPreview(target: target, settings: value) { [weak self] in
                         guard shouldRestorePreferences, let self else { return }
                         self.preferencesWindow?.makeKeyAndOrderFront(nil)
                         NSApp.activate(ignoringOtherApps: true)
@@ -151,10 +166,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ScheduleEngineDelegate
         popover.performClose(nil)
         if let session = engine.activeBreakSession() {
             logger.info(
-                "break_enter id=\(session.id.uuidString, privacy: .public) kind=\(kind.rawValue, privacy: .public) source=\(session.source.rawValue, privacy: .public) eye_slots=\(engine.snapshot.scheduledEyeBreaksSinceStand)"
+                "break_enter id=\(session.id.uuidString, privacy: .public) kind=\(kind.rawValue, privacy: .public) source=\(session.source.rawValue, privacy: .public) eye_slots=\(engine.snapshot.scheduledEyeBreaksSinceStand) attached_habits=\(session.attachedHabits.map(\.id).joined(separator: ","), privacy: .public)"
             )
         }
         overlays.show(engine: engine, settings: settings)
+    }
+
+    func scheduleEngine(_ engine: ScheduleEngine, didEnterHabit habitID: String) {
+        popover.performClose(nil)
+        if let session = engine.activeHabitSession() {
+            logger.info(
+                "habit_enter id=\(session.id.uuidString, privacy: .public) habit=\(habitID, privacy: .public) source=\(session.source.rawValue, privacy: .public) today_total=\(session.todayTotal)"
+            )
+        }
+        overlays.showHabit(engine: engine, settings: settings)
     }
 
     func scheduleEngine(_ engine: ScheduleEngine, didEndBreak outcome: BreakOutcome) {
@@ -169,14 +194,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ScheduleEngineDelegate
 
     private func updateStatusItem() {
         let state = engine.viewState()
-        if settings.showTimeInMenuBar, !state.isStopped {
+        let hasTimer = !state.isStopped && (settings.hasCadencePlan || state.primaryHabitID != nil)
+        if settings.showTimeInMenuBar, hasTimer {
             let seconds = max(0, Int(ceil(state.remaining)))
             statusItem.button?.title = String(format: " %02d:%02d", seconds / 60, seconds % 60)
         } else {
             statusItem.button?.title = ""
         }
+        let symbol: String
+        if state.isStopped {
+            symbol = "stop.circle"
+        } else if state.isPaused {
+            symbol = "pause.circle"
+        } else if case .habitResting = state.phase {
+            symbol = "drop.fill"
+        } else if state.primaryHabitID != nil {
+            symbol = "drop.fill"
+        } else {
+            symbol = "figure.walk"
+        }
         statusItem.button?.image = NSImage(
-            systemSymbolName: state.isStopped ? "stop.circle" : (state.isPaused ? "pause.circle" : "figure.walk"),
+            systemSymbolName: symbol,
             accessibilityDescription: "RestPilot"
         )
     }

@@ -660,6 +660,7 @@ import Testing
     var disabledPlans = AppSettings.default
     disabledPlans.eyeEnabled = false
     disabledPlans.standEnabled = false
+    disabledPlans.waterReminder.enabled = false
     disabledPlans.strengthenSkipReminders = false
 
     var mixedAppearance = AppSettings.default
@@ -682,6 +683,11 @@ import Testing
         BreakContent(text: "闭上眼睛，做三次缓慢呼吸", isEnabled: false)
     ]
 
+    var waterFocused = AppSettings.default
+    waterFocused.eyeEnabled = false
+    waterFocused.standEnabled = false
+    waterFocused.waterReminder.enabled = true
+
     let variants: [(
         name: String,
         settings: AppSettings,
@@ -695,6 +701,13 @@ import Testing
             .plans,
             .light,
             SettingsWindowMetrics.defaultSize
+        ),
+        (
+            "settings-water-cups-light",
+            waterFocused,
+            .plans,
+            .light,
+            CGSize(width: 820, height: 680)
         ),
         (
             "settings-plans-disabled-dark",
@@ -827,6 +840,9 @@ private func edgeStripIsUniform(_ bitmap: NSBitmapImageRep, leading: Bool) -> Bo
         settings: .default,
         now: now.addingTimeInterval(-5 * 60)
     )
+    running.recordHabitCompletion(BuiltInHabitID.water, amount: 150, now: now.addingTimeInterval(-12 * 60))
+    running.recordHabitCompletion(BuiltInHabitID.water, amount: 250, now: now.addingTimeInterval(-6 * 60))
+    running.recordHabitCompletion(BuiltInHabitID.water, amount: 350, now: now.addingTimeInterval(-2 * 60))
     let paused = ScheduleEngine(settings: .default, now: now)
     paused.setPaused(true, reason: .manual, now: now)
 
@@ -878,6 +894,7 @@ private func edgeStripIsUniform(_ bitmap: NSBitmapImageRep, leading: Bool) -> Bo
     var settings = AppSettings.default
     settings.eyeEnabled = false
     settings.standEnabled = false
+    settings.waterReminder.enabled = false
     settings.workMinutes = 1
     let start = Date(timeIntervalSince1970: 6_000)
     let engine = ScheduleEngine(settings: settings, now: start)
@@ -984,6 +1001,324 @@ private func edgeStripIsUniform(_ bitmap: NSBitmapImageRep, leading: Bool) -> Bo
     #expect(panel.canBecomeKey)
     #expect(!panel.canBecomeMain)
     #expect(hostingView.acceptsFirstMouse(for: nil))
+}
+
+@MainActor
+@Test func waterOnlyModeKeepsRunningAndTriggersStandaloneOverlay() {
+    var settings = AppSettings.default
+    settings.eyeEnabled = false
+    settings.standEnabled = false
+    settings.waterReminder.enabled = true
+    settings.waterReminder.intervalMinutes = 45
+    settings.waterReminder.overlayDurationSeconds = 15
+    let customCup = HabitMeasurePreset(name: "保温杯", amount: 420)
+    settings.waterReminder.presets = [customCup]
+    settings.waterReminder.defaultPresetID = customCup.id
+    let start = Date(timeIntervalSince1970: 400_000)
+    let engine = ScheduleEngine(settings: settings, now: start)
+
+    let state = engine.viewState(now: start.addingTimeInterval(5 * 60))
+    #expect(state.primaryHabitID == BuiltInHabitID.water)
+    #expect(state.remaining == 40 * 60)
+
+    let dueAt = start.addingTimeInterval(45 * 60)
+    engine.tick(now: dueAt)
+    #expect(engine.snapshot.phase == .habitResting(BuiltInHabitID.water))
+    #expect(engine.activeHabitSession(now: dueAt)?.config.id == BuiltInHabitID.water)
+
+    let finishedAt = dueAt.addingTimeInterval(15)
+    engine.tick(now: finishedAt)
+    #expect(engine.snapshot.phase == .working)
+    #expect(engine.todayHabitTotal(for: BuiltInHabitID.water, now: finishedAt) == 420)
+    #expect(engine.snapshot.habitStates[BuiltInHabitID.water]?.nextAt == finishedAt.addingTimeInterval(45 * 60))
+}
+
+@MainActor
+@Test func waterReminderCoalescesIntoNearbyEyeBreakWithoutEndingIt() {
+    var settings = AppSettings.default
+    settings.workMinutes = 20
+    settings.waterReminder.enabled = true
+    settings.waterReminder.intervalMinutes = 23
+    let start = Date(timeIntervalSince1970: 410_000)
+    let engine = ScheduleEngine(settings: settings, now: start)
+
+    // At 20m, water is 3m away (within 5m lead window) so it attaches to the eye break.
+    let breakAt = start.addingTimeInterval(20 * 60)
+    engine.tick(now: breakAt)
+    #expect(engine.snapshot.phase == .resting(.eye))
+    #expect(engine.activeBreakSession(now: breakAt)?.attachedHabits.map(\.id) == [BuiltInHabitID.water])
+
+    let drinkAt = breakAt.addingTimeInterval(4)
+    engine.recordHabitCompletion(BuiltInHabitID.water, amount: 350, now: drinkAt)
+    #expect(engine.snapshot.phase == .resting(.eye))
+    #expect(engine.isAttachedHabitCompleted(BuiltInHabitID.water))
+    #expect(engine.todayHabitTotal(for: BuiltInHabitID.water, now: drinkAt) == 350)
+    #expect(engine.snapshot.habitStates[BuiltInHabitID.water]?.nextAt == drinkAt.addingTimeInterval(23 * 60))
+}
+
+@MainActor
+@Test func waterReminderDefersWhenUpcomingBreakIsWithinDeferWindow() {
+    var settings = AppSettings.default
+    settings.workMinutes = 20
+    settings.waterReminder.enabled = true
+    settings.waterReminder.intervalMinutes = 12
+    let start = Date(timeIntervalSince1970: 420_000)
+    let engine = ScheduleEngine(settings: settings, now: start)
+
+    // At 12m, eye break is 8m away (<= 10m defer window): stay in working phase.
+    engine.tick(now: start.addingTimeInterval(12 * 60))
+    #expect(engine.snapshot.phase == .working)
+
+    // At 20m, eye break starts with water coalesced.
+    let breakAt = start.addingTimeInterval(20 * 60)
+    engine.tick(now: breakAt)
+    #expect(engine.snapshot.phase == .resting(.eye))
+    #expect(engine.activeBreakSession(now: breakAt)?.attachedHabits.map(\.id) == [BuiltInHabitID.water])
+}
+
+@MainActor
+@Test func standaloneWaterOverlayPreservesLongFocusCountdown() {
+    var settings = AppSettings.default
+    settings.workMinutes = 60
+    settings.waterReminder.enabled = true
+    settings.waterReminder.intervalMinutes = 30
+    let start = Date(timeIntervalSince1970: 430_000)
+    let engine = ScheduleEngine(settings: settings, now: start)
+
+    // At 30m, eye break is 30m away (> 10m): standalone water overlay triggers.
+    let waterAt = start.addingTimeInterval(30 * 60)
+    engine.tick(now: waterAt)
+    #expect(engine.snapshot.phase == .habitResting(BuiltInHabitID.water))
+
+    let doneAt = waterAt.addingTimeInterval(5)
+    engine.recordHabitCompletion(BuiltInHabitID.water, amount: 500, now: doneAt)
+    #expect(engine.snapshot.phase == .working)
+    #expect(engine.todayHabitTotal(for: BuiltInHabitID.water, now: doneAt) == 500)
+    #expect(engine.viewState(now: doneAt).remaining == 30 * 60)
+}
+
+@MainActor
+@Test func uncompletedAttachedWaterDefersAfterBreakEndsToPreventDoublePopup() {
+    var settings = AppSettings.default
+    settings.workMinutes = 20
+    settings.eyeBreakSeconds = 20
+    settings.waterReminder.enabled = true
+    settings.waterReminder.intervalMinutes = 20
+    let start = Date(timeIntervalSince1970: 440_000)
+    let engine = ScheduleEngine(settings: settings, now: start)
+
+    let breakAt = start.addingTimeInterval(20 * 60)
+    engine.tick(now: breakAt)
+    #expect(engine.snapshot.phase == .resting(.eye))
+    #expect(engine.activeBreakSession(now: breakAt)?.attachedHabits.map(\.id) == [BuiltInHabitID.water])
+
+    // Finish eye break without tapping water check-in.
+    let endAt = breakAt.addingTimeInterval(20)
+    engine.tick(now: endAt)
+    #expect(engine.snapshot.phase == .working)
+
+    // Next second must not immediately slam a second standalone overlay.
+    engine.tick(now: endAt.addingTimeInterval(1))
+    #expect(engine.snapshot.phase == .working)
+    #expect(engine.snapshot.habitStates[BuiltInHabitID.water]?.nextAt == endAt.addingTimeInterval(10 * 60))
+}
+
+@MainActor
+@Test func manualWaterCheckInAccumulatesCustomAmountsAndUndoRemovesLastEntry() {
+    var settings = AppSettings.default
+    settings.workMinutes = 20
+    settings.waterReminder.enabled = true
+    settings.waterReminder.intervalMinutes = 45
+    let start = Date(timeIntervalSince1970: 450_000)
+    let engine = ScheduleEngine(settings: settings, now: start)
+    let workDeadline = engine.snapshot.deadline
+
+    let firstAt = start.addingTimeInterval(10 * 60)
+    engine.recordHabitCompletion(BuiltInHabitID.water, amount: 150, now: firstAt)
+    let secondAt = firstAt.addingTimeInterval(60)
+    engine.recordHabitCompletion(BuiltInHabitID.water, amount: 350, now: secondAt)
+
+    #expect(engine.todayHabitTotal(for: BuiltInHabitID.water, now: secondAt) == 500)
+    #expect(engine.lastTodayHabitAmount(for: BuiltInHabitID.water, now: secondAt) == 350)
+    #expect(engine.snapshot.habitStates[BuiltInHabitID.water]?.nextAt == secondAt.addingTimeInterval(45 * 60))
+    #expect(engine.snapshot.deadline == workDeadline)
+
+    engine.undoLastHabitCompletion(BuiltInHabitID.water, now: secondAt.addingTimeInterval(5))
+    #expect(engine.todayHabitTotal(for: BuiltInHabitID.water, now: secondAt.addingTimeInterval(5)) == 150)
+}
+
+@MainActor
+@Test func waterGoalMetSilencesAutomaticRemindersUntilNextDay() {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+    var settings = AppSettings.default
+    settings.eyeEnabled = false
+    settings.standEnabled = false
+    settings.waterReminder.enabled = true
+    settings.waterReminder.intervalMinutes = 30
+    settings.waterReminder.dailyGoal = 600
+    let day1 = Date(timeIntervalSince1970: 500_000)
+    let engine = ScheduleEngine(settings: settings, now: day1)
+
+    engine.recordHabitCompletion(BuiltInHabitID.water, amount: 250, now: day1.addingTimeInterval(60))
+    engine.recordHabitCompletion(BuiltInHabitID.water, amount: 350, now: day1.addingTimeInterval(120))
+    #expect(engine.isHabitGoalMet(BuiltInHabitID.water, now: day1.addingTimeInterval(120), calendar: calendar))
+
+    // Even well past nextAt on day 1, automatic reminder stays silent.
+    engine.tick(now: day1.addingTimeInterval(60 * 60), calendar: calendar)
+    #expect(engine.snapshot.phase == .working)
+
+    // Next day resets total to 0 and resumes reminders.
+    let day2 = day1.addingTimeInterval(24 * 60 * 60)
+    #expect(engine.todayHabitTotal(for: BuiltInHabitID.water, now: day2, calendar: calendar) == 0)
+    engine.tick(now: day2, calendar: calendar)
+    #expect(engine.snapshot.phase == .habitResting(BuiltInHabitID.water))
+}
+
+@MainActor
+@Test func skippingWaterOverlayDoesNotAddRestDebtAndPauseShiftsWaterClock() {
+    var settings = AppSettings.default
+    settings.eyeEnabled = false
+    settings.standEnabled = false
+    settings.waterReminder.enabled = true
+    settings.waterReminder.intervalMinutes = 30
+    let start = Date(timeIntervalSince1970: 520_000)
+    let engine = ScheduleEngine(settings: settings, now: start)
+
+    engine.setPaused(true, reason: .screenLocked, now: start.addingTimeInterval(5 * 60))
+    engine.setPaused(false, reason: .screenLocked, now: start.addingTimeInterval(15 * 60))
+    #expect(engine.snapshot.habitStates[BuiltInHabitID.water]?.nextAt == start.addingTimeInterval(40 * 60))
+
+    let dueAt = start.addingTimeInterval(40 * 60)
+    engine.tick(now: dueAt)
+    #expect(engine.snapshot.phase == .habitResting(BuiltInHabitID.water))
+
+    engine.skipActiveHabitBreak(now: dueAt.addingTimeInterval(3))
+    #expect(engine.snapshot.phase == .working)
+    #expect(engine.restDebt(now: dueAt.addingTimeInterval(3)) == 0)
+    #expect(engine.todayHabitTotal(for: BuiltInHabitID.water, now: dueAt.addingTimeInterval(3)) == 0)
+}
+
+@Test func legacySettingsAndSnapshotDecodeWithDefaultWaterReminder() throws {
+    let encodedSettings = try JSONEncoder().encode(AppSettings.default)
+    var settingsObj = try #require(JSONSerialization.jsonObject(with: encodedSettings) as? [String: Any])
+    settingsObj.removeValue(forKey: "habitRemindersValue")
+    let legacySettingsData = try JSONSerialization.data(withJSONObject: settingsObj)
+    let decodedSettings = try JSONDecoder().decode(AppSettings.self, from: legacySettingsData)
+    #expect(decodedSettings.waterReminder.enabled)
+    #expect(decodedSettings.waterReminder.intervalMinutes == 45)
+    #expect(decodedSettings.waterReminder.dailyGoal == 2000)
+    #expect(decodedSettings.waterReminder.defaultAmount == 250)
+    #expect(decodedSettings.waterReminder.unit == "ml")
+
+    let encodedSnap = try JSONEncoder().encode(ScheduleSnapshot())
+    var snapObj = try #require(JSONSerialization.jsonObject(with: encodedSnap) as? [String: Any])
+    snapObj.removeValue(forKey: "habitStates")
+    snapObj.removeValue(forKey: "habitRecords")
+    snapObj.removeValue(forKey: "attachedHabitIDs")
+    snapObj.removeValue(forKey: "completedAttachedHabitIDs")
+    let legacySnapData = try JSONSerialization.data(withJSONObject: snapObj)
+    let decodedSnap = try JSONDecoder().decode(ScheduleSnapshot.self, from: legacySnapData)
+    #expect(decodedSnap.habitStates.isEmpty)
+    #expect(decodedSnap.habitRecords.isEmpty)
+}
+
+@MainActor
+@Test func waterAndMergedOverlaysRenderCleanly() throws {
+    let outputDirectory = ProcessInfo.processInfo.environment[
+        "RESTPILOT_VISUAL_OUTPUT_DIR"
+    ]
+    if let outputDirectory {
+        try FileManager.default.createDirectory(
+            atPath: outputDirectory,
+            withIntermediateDirectories: true
+        )
+    }
+
+    let settings = AppSettings.default
+    let size = CGSize(width: 1_728, height: 1_117)
+
+    let waterPresets = HabitReminderConfig.defaultWaterPresets
+    let waterView = ZStack {
+        OverlayBackground(settings: settings, backgroundPath: nil, tone: .aqua)
+        BreakPresentation(
+            eyebrow: "喝水提醒",
+            eyebrowIcon: "drop.fill",
+            tone: .aqua,
+            time: "00:15",
+            progress: 0.75,
+            content: BreakContent(text: "喝几口温水，给身体补补水"),
+            settings: settings,
+            hasBackgroundImage: false,
+            reminderMessage: "今日已喝 750 / 2000 ml",
+            goalProgress: (current: 750, goal: 2000),
+            cupSelector: OverlayCupSelectorConfig(
+                prompt: "选一下这次用的水杯",
+                presets: waterPresets,
+                unit: "ml",
+                selectedPresetID: waterPresets[1].id,
+                completedSummary: nil,
+                onSelect: { _ in }
+            ),
+            primaryAction: OverlayPrimaryAction(
+                title: "喝好了 · +250 ml",
+                icon: "drop.fill",
+                tint: RestPilotTheme.overlayWaterAccent,
+                keycap: "return",
+                isDisabled: false,
+                action: {}
+            ),
+            snoozeTitle: "延后 10 分钟",
+            snoozeAction: {},
+            secondaryTitle: "跳过",
+            secondaryAction: {}
+        )
+    }
+    .frame(width: size.width, height: size.height)
+
+    let waterRenderer = ImageRenderer(content: waterView)
+    waterRenderer.proposedSize = ProposedViewSize(size)
+    let waterImage = try #require(waterRenderer.nsImage)
+    #expect(waterImage.size == size)
+
+    let mergedView = ZStack {
+        OverlayBackground(settings: settings, backgroundPath: nil, tone: .warm)
+        BreakPresentation(
+            eyebrow: "站立休息",
+            eyebrowIcon: "figure.walk",
+            secondaryChip: (title: "喝水提醒", icon: "drop.fill", accent: RestPilotTheme.overlayWaterAccent),
+            tone: .warm,
+            time: "04:42",
+            progress: 0.94,
+            content: BreakContent(text: "站起来走一走"),
+            settings: settings,
+            hasBackgroundImage: false,
+            reminderMessage: nil,
+            cupSelector: OverlayCupSelectorConfig(
+                prompt: "顺手记一下这次喝了多少（今日 750 / 2000 ml）",
+                presets: waterPresets,
+                unit: "ml",
+                selectedPresetID: nil,
+                completedSummary: nil,
+                onSelect: { _ in }
+            ),
+            snoozeTitle: "延后 5 分钟",
+            snoozeAction: {},
+            secondaryTitle: "跳过",
+            secondaryAction: {}
+        )
+    }
+    .frame(width: size.width, height: size.height)
+
+    let mergedRenderer = ImageRenderer(content: mergedView)
+    mergedRenderer.proposedSize = ProposedViewSize(size)
+    let mergedImage = try #require(mergedRenderer.nsImage)
+    #expect(mergedImage.size == size)
+
+    if let outputDirectory {
+        try writePNG(waterImage, to: URL(fileURLWithPath: outputDirectory).appendingPathComponent("water-overlay.png"))
+        try writePNG(mergedImage, to: URL(fileURLWithPath: outputDirectory).appendingPathComponent("merged-break-water-overlay.png"))
+    }
 }
 
 private func writePNG(_ image: NSImage, to output: URL) throws {
