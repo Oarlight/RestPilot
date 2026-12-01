@@ -198,7 +198,7 @@ struct PreferencesView: View {
             SettingsGroup(title: "智能暂停") {
                 SettingsRow(
                     title: "锁屏或睡眠时暂停",
-                    detail: "返回后从原来的剩余时间继续，护眼与喝水同步暂停",
+                    detail: "工作中离开超过 5 分钟回来会重新计时；休息中锁屏继续走完",
                     icon: ("lock.fill", RestPilotTheme.stand, RestPilotTheme.standSurface)
                 ) {
                     Toggle("", isOn: $settings.pauseWhenLocked).labelsHidden()
@@ -231,13 +231,22 @@ struct PreferencesView: View {
             planGroup(kind: .eye, enabled: $settings.eyeEnabled)
             planGroup(kind: .stand, enabled: $settings.standEnabled)
             waterPlanGroup
+            SettingsGroup(title: "休息前预告") {
+                SettingsRow(
+                    title: "全屏前 15 秒顶部轻预告",
+                    detail: "提前在屏幕顶部轻提示，不抢键盘焦点，可直接延后或跳过",
+                    icon: ("bell.badge", RestPilotTheme.active, RestPilotTheme.activeSurface)
+                ) {
+                    Toggle("", isOn: $settings.showPreBreakNotice).labelsHidden()
+                }
+            }
             SettingsGroup(
                 title: "休息欠账",
-                footer: "仅针对眼睛与站立休息：完成或部分完成的休息按实际时长抵扣，离开电脑 15 分钟以上也算休息。欠账隔天清零。"
+                footer: "仅针对眼睛与站立休息：完成或部分完成的休息按实际时长抵扣；离开电脑 30 分钟以上（如午休）自动清零旧欠账，隔天也会清零。"
             ) {
                 SettingsRow(
                     title: "记录当天欠下的休息",
-                    detail: "跳过的时长会累计。欠账多时下一次休息适度延长，跳过需等待 10 秒",
+                    detail: "忙时跳过的时长会累计，不忙时下一次休息适度延长补足，随时可延后或跳过",
                     icon: ("clock.arrow.circlepath", RestPilotTheme.warning, RestPilotTheme.warningSurface)
                 ) {
                     Toggle("", isOn: $settings.strengthenSkipReminders).labelsHidden()
@@ -306,12 +315,12 @@ struct PreferencesView: View {
         return SettingsGroup(
             title: "喝水提醒",
             footer: water.wrappedValue.enabled
-                ? "临近护眼或站立休息时会自动顺路合并提示；自定义水杯会同步出现在菜单栏和全屏喝水界面，默认水杯用于倒计时结束自动记账。"
+                ? "独立全屏提醒，自动与护眼/站立错峰避免连弹；点击水杯或按回车一步记账，不会倒计时自动记账。"
                 : nil
         ) {
             SettingsRow(
                 title: "定时提醒喝水",
-                detail: "独立间隔计时，按每日饮水总量与自定义水杯记录",
+                detail: "独立间隔计时，独立全屏提醒并按水杯记录饮水量",
                 icon: ("drop.fill", RestPilotTheme.water, RestPilotTheme.waterSurface)
             ) {
                 Toggle("", isOn: water.enabled)
@@ -323,8 +332,6 @@ struct PreferencesView: View {
                 numberRow("每隔多久提醒喝水", value: water.intervalMinutes, range: 10...180, unit: "分钟", step: 5)
                 RowDivider()
                 numberRow("每日饮水目标", value: water.dailyGoal, range: 500...5000, unit: "ml", step: 100)
-                RowDivider()
-                numberRow("全屏停留时长", value: water.overlayDurationSeconds, range: 5...120, unit: "秒", step: 5)
                 RowDivider()
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
@@ -519,7 +526,7 @@ struct PreferencesView: View {
                     }
                     .padding(.horizontal, 4)
                     contentCards
-                    Text("拖动卡片排序，图片也可以直接拖到卡片中。")
+                    Text("拖动卡片排序，休息时会按当前顺序依次轮播；图片也可以直接拖到卡片中。")
                         .font(.system(size: 11.5))
                         .foregroundStyle(RestPilotTheme.inkTertiary)
                         .padding(.horizontal, 4)
@@ -777,8 +784,10 @@ struct PreferencesView: View {
                     Toggle("", isOn: $settings.showCountdown).labelsHidden()
                 }
                 RowDivider()
-                sliderRow("色彩浓度", value: $settings.overlayOpacity, in: 0.55...0.98)
-                RowDivider()
+                if settings.backgroundMode == .none {
+                    sliderRow(settings.overlayStyle == .frosted ? "柔雾浓度" : "色彩浓度", value: $settings.overlayOpacity, in: 0.55...0.98)
+                    RowDivider()
+                }
                 sliderRow("文字大小", value: $settings.textScale, in: 0.75...1.35)
                 RowDivider()
                 sliderRow("图片大小", value: $settings.imageScale, in: 0.6...1.4)
@@ -1018,15 +1027,17 @@ private struct InlineBreakPreview: View {
     let target: ReminderTarget
     let content: BreakContent
     let settings: AppSettings
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         let backgroundPath = settings.resolvedBackgroundPath()
-        let usesLightText = backgroundPath != nil || settings.overlayStyle == .dimmed
+        let usesLightText = backgroundPath != nil || settings.overlayStyle == .dimmed || colorScheme == .dark
         let isHabit: Bool = {
             if case .habit = target { return true }
             return false
         }()
         let tone: OverlayTone = isHabit ? .aqua : .warm
+        let accent = colorScheme == .dark ? tone.darkAccent : tone.lightAccent
         let chipTitle: String
         let chipIcon: String
         switch target {
@@ -1047,7 +1058,7 @@ private struct InlineBreakPreview: View {
                         title: chipTitle,
                         usesLightText: usesLightText,
                         icon: chipIcon,
-                        accent: tone.lightAccent,
+                        accent: accent,
                         scale: 0.85
                     )
                     Text(content.text)
@@ -1056,12 +1067,12 @@ private struct InlineBreakPreview: View {
                         .lineLimit(2)
                         .shadow(color: .black.opacity(backgroundPath != nil ? 0.28 : 0), radius: 10, y: 2)
                         .padding(.top, 14)
-                    if settings.showCountdown {
+                    if settings.showCountdown && !isHabit {
                         CountdownPill(
                             time: formattedCountdown(settings.duration(for: target)),
                             progress: 0.7,
                             usesLightText: usesLightText,
-                            accent: tone.lightAccent,
+                            accent: accent,
                             scale: 0.7 * settings.textScale
                         )
                         .padding(.top, 18)
@@ -1072,13 +1083,27 @@ private struct InlineBreakPreview: View {
                             HydrationProgressTrack(
                                 current: min(water.defaultAmount * 3, water.dailyGoal),
                                 goal: water.dailyGoal,
-                                tint: usesLightText ? Color.white.opacity(0.9) : tone.lightAccent,
+                                tint: usesLightText ? Color.white.opacity(0.9) : accent,
                                 track: usesLightText ? Color.white.opacity(0.24) : RestPilotTheme.overlayInk.opacity(0.10),
                                 height: 5
                             )
                             .frame(maxWidth: 150)
                             .padding(.top, 14)
                         }
+                        HStack(spacing: 6) {
+                            ForEach(Array(water.presets.prefix(3).enumerated()), id: \.offset) { _, preset in
+                                HStack(spacing: 4) {
+                                    Image(systemName: "drop.fill").font(.system(size: 9))
+                                    Text("\(preset.name) \(preset.amount)")
+                                        .font(.system(size: 10.5, weight: .medium))
+                                        .lineLimit(1)
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(Capsule().fill(usesLightText ? Color.white.opacity(0.18) : accent.opacity(0.14)))
+                            }
+                        }
+                        .padding(.top, 12)
                     }
                     if let path = content.imagePath, let image = NSImage(contentsOfFile: path) {
                         Image(nsImage: image).resizable().scaledToFit()
@@ -1119,18 +1144,8 @@ private struct InlineBreakPreview: View {
         OverlayActionRow(
             usesLightText: usesLightText,
             controlSize: .compact,
-            primaryAction: isHabit
-                ? OverlayPrimaryAction(
-                    title: "喝好了 · +\(settings.waterReminder.defaultAmount) ml",
-                    icon: "drop.fill",
-                    tint: RestPilotTheme.overlayWaterAccent,
-                    keycap: nil,
-                    isDisabled: false,
-                    action: {}
-                )
-                : nil,
             snoozeTitle: isHabit ? "延后 10 分钟" : "延后 5 分钟",
-            snoozeAction: isHabit ? nil : {},
+            snoozeAction: {},
             secondaryTitle: settings.showSkipButton ? "跳过" : nil,
             secondaryAction: settings.showSkipButton ? {} : nil,
             enablesEscapeShortcut: false,

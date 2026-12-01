@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 
 @MainActor
@@ -10,11 +11,11 @@ protocol ScheduleEngineDelegate: AnyObject {
 }
 
 @MainActor
-final class ScheduleEngine {
+final class ScheduleEngine: ObservableObject {
     weak var delegate: ScheduleEngineDelegate?
 
-    private(set) var settings: AppSettings
-    private(set) var snapshot: ScheduleSnapshot
+    @Published private(set) var settings: AppSettings
+    @Published private(set) var snapshot: ScheduleSnapshot
     private var timer: Timer?
 
     init(settings: AppSettings, snapshot: ScheduleSnapshot? = nil, now: Date = Date()) {
@@ -56,7 +57,13 @@ final class ScheduleEngine {
     }
 
     func viewState(now: Date = Date(), calendar: Calendar = .current) -> ScheduleViewState {
-        let reference = snapshot.pausedAt ?? now
+        let reference: Date
+        if case .resting = snapshot.phase {
+            // System away does not freeze an active eye/stand break; only manual pause does.
+            reference = snapshot.pauseReasons.contains(.manual) ? (snapshot.pausedAt ?? now) : now
+        } else {
+            reference = snapshot.pausedAt ?? now
+        }
 
         // When eye and stand are both disabled, let the main countdown follow
         // the earliest enabled habit reminder that still has goal remaining.
@@ -67,6 +74,7 @@ final class ScheduleEngine {
                     remaining: max(0, nextHabit.nextAt.timeIntervalSince(reference)),
                     duration: nextHabit.config.interval,
                     pauseReasons: snapshot.pauseReasons,
+                    manualPauseUntil: snapshot.manualPauseUntil,
                     content: nil,
                     primaryHabitID: nextHabit.config.id
                 )
@@ -76,6 +84,7 @@ final class ScheduleEngine {
                 remaining: 0,
                 duration: 0,
                 pauseReasons: snapshot.pauseReasons,
+                manualPauseUntil: snapshot.manualPauseUntil,
                 content: nil,
                 primaryHabitID: nil
             )
@@ -89,17 +98,49 @@ final class ScheduleEngine {
             duration = snapshot.phaseDuration
         case .resting(let kind):
             duration = snapshot.phaseDuration > 0 ? snapshot.phaseDuration : settings.duration(for: kind)
-        case .habitResting(let habitID):
-            duration = snapshot.phaseDuration > 0
-                ? snapshot.phaseDuration
-                : (settings.habitConfig(id: habitID)?.overlayDuration ?? HabitReminderConfig.defaultWater.overlayDuration)
+        case .habitResting:
+            duration = snapshot.phaseDuration > 0 ? snapshot.phaseDuration : HabitSpacingPolicy.unattendedTimeout
         }
         return ScheduleViewState(
             phase: snapshot.phase,
             remaining: max(0, snapshot.deadline.timeIntervalSince(reference)),
             duration: duration,
             pauseReasons: snapshot.pauseReasons,
+            manualPauseUntil: snapshot.manualPauseUntil,
             content: currentContent()
+        )
+    }
+
+    /// Returns the lightweight pre-break notice during the final lead window
+    /// before an automatic or snoozed eye/stand break.
+    func activePreBreakNotice(now: Date = Date(), calendar: Calendar = .current) -> PreBreakNotice? {
+        guard settings.showPreBreakNotice,
+              settings.hasCadencePlan,
+              snapshot.pauseReasons.isEmpty else { return nil }
+
+        let kind: BreakKind
+        switch snapshot.phase {
+        case .working:
+            guard let next = nextScheduledBreakKind() else { return nil }
+            kind = next
+        case .snoozed(let snoozedKind):
+            kind = snoozedKind
+        case .resting, .habitResting, .stopped:
+            return nil
+        }
+
+        let remaining = snapshot.deadline.timeIntervalSince(now)
+        guard remaining > 0, remaining <= PreBreakNoticePolicy.leadSeconds else { return nil }
+
+        let debt = restDebt(now: now, calendar: calendar)
+        let extra = RestDebtPolicy.extraDuration(for: kind, debt: debt)
+        let totalDuration = settings.duration(for: kind) + extra
+        return PreBreakNotice(
+            kind: kind,
+            remaining: remaining,
+            breakDuration: totalDuration,
+            extendedBy: extra,
+            restDebt: debt
         )
     }
 
@@ -149,10 +190,6 @@ final class ScheduleEngine {
         return todayHabitTotal(for: habitID, now: now, calendar: calendar) >= config.dailyGoal
     }
 
-    func isAttachedHabitCompleted(_ habitID: String) -> Bool {
-        snapshot.completedAttachedHabitIDs.contains(habitID)
-    }
-
     func nextScheduledBreakKind() -> BreakKind? {
         switch snapshot.phase {
         case .working:
@@ -170,7 +207,6 @@ final class ScheduleEngine {
         guard case .resting(let kind) = snapshot.phase,
               let id = snapshot.currentBreakID else { return nil }
         let fallback = kind == .eye ? "看看远处，让眼睛放松一下" : "站起来活动一下"
-        let attached = snapshot.attachedHabitIDs.compactMap { settings.habitConfig(id: $0) }
         return BreakSession(
             id: id,
             kind: kind,
@@ -178,8 +214,7 @@ final class ScheduleEngine {
             startedAt: snapshot.phaseStartedAt,
             content: currentContent() ?? BreakContent(text: fallback),
             restDebt: restDebt(now: now),
-            extendedBy: max(0, snapshot.phaseDuration - settings.duration(for: kind)),
-            attachedHabits: attached
+            extendedBy: max(0, snapshot.phaseDuration - settings.duration(for: kind))
         )
     }
 
@@ -201,7 +236,12 @@ final class ScheduleEngine {
     func remaining(for sessionID: UUID, now: Date = Date()) -> TimeInterval {
         guard snapshot.currentBreakID == sessionID,
               snapshot.phase.isOverlayActive else { return 0 }
-        let reference = snapshot.pausedAt ?? now
+        let reference: Date
+        if case .resting = snapshot.phase {
+            reference = snapshot.pauseReasons.contains(.manual) ? (snapshot.pausedAt ?? now) : now
+        } else {
+            reference = snapshot.pausedAt ?? now
+        }
         return max(0, snapshot.deadline.timeIntervalSince(reference))
     }
 
@@ -217,59 +257,89 @@ final class ScheduleEngine {
         }
     }
 
-    /// Rest owed today, in seconds. Skipping adds the part of the break that
-    /// was not shown; any rest actually taken (a finished or partial break, or
-    /// a long spell away from the Mac) pays it down in order. The balance never
-    /// goes negative, so rest taken with no debt is not banked.
+    private enum DebtEventKind {
+        case delta(TimeInterval)
+        case clear
+
+        var tieBreakOrder: Int {
+            switch self {
+            case .delta: return 0
+            case .clear: return 1
+            }
+        }
+    }
+
+    /// Rest owed today, in seconds. Skipping adds the unshown portion; finished
+    /// or partial rest pays it down in chronological order; extended away spans
+    /// (>= 30 min, e.g. lunch or nap) clear earlier debt. Never goes negative.
     func restDebt(now: Date = Date(), calendar: Calendar = .current) -> TimeInterval {
         guard settings.strengthenSkipReminders else { return 0 }
-        var events: [(at: Date, delta: TimeInterval)] = []
+        var events: [(at: Date, kind: DebtEventKind)] = []
         for record in snapshot.recentBreaks where calendar.isDate(record.endedAt, inSameDayAs: now) {
             switch record.outcome {
             case .skipped:
-                events.append((record.endedAt, record.plannedDuration - record.presentedDuration))
+                events.append((record.endedAt, .delta(record.plannedDuration - record.presentedDuration)))
             case .completed, .cancelled:
-                events.append((record.endedAt, -record.presentedDuration))
+                events.append((record.endedAt, .delta(-record.presentedDuration)))
             case .snoozed:
-                // The break comes back after the snooze; that record settles it.
                 break
             }
         }
-        for away in snapshot.awayPeriods where calendar.isDate(away.endedAt, inSameDayAs: now) {
-            events.append((away.endedAt, -away.duration))
+        for away in snapshot.awayPeriods
+        where calendar.isDate(away.endedAt, inSameDayAs: now) && away.duration >= RestDebtPolicy.debtClearThreshold {
+            events.append((away.endedAt, .clear))
         }
-        events.sort { $0.at < $1.at }
+        events.sort { lhs, rhs in
+            if lhs.at != rhs.at { return lhs.at < rhs.at }
+            return lhs.kind.tieBreakOrder < rhs.kind.tieBreakOrder
+        }
         return events.reduce(into: TimeInterval(0)) { debt, event in
-            debt = max(0, debt + event.delta)
+            switch event.kind {
+            case .delta(let delta):
+                debt = max(0, debt + delta)
+            case .clear:
+                debt = 0
+            }
         }
     }
 
-    func setPaused(_ paused: Bool, reason: PauseReason, now: Date = Date()) {
-        if paused {
-            guard snapshot.pauseReasons.insert(reason).inserted else { return }
-            if snapshot.pauseReasons.count == 1 { snapshot.pausedAt = now }
-            if reason != .manual, snapshot.awayStartedAt == nil { snapshot.awayStartedAt = now }
-        } else {
-            guard snapshot.pauseReasons.remove(reason) != nil else { return }
-            if snapshot.pauseReasons.isEmpty, let pausedAt = snapshot.pausedAt {
-                let delta = now.timeIntervalSince(pausedAt)
-                snapshot.deadline = snapshot.deadline.addingTimeInterval(delta)
-                shiftHabitDeadlines(by: delta)
-                snapshot.pausedAt = nil
-            }
-            if snapshot.pauseReasons.allSatisfy({ $0 == .manual }) {
-                recordAwayPeriod(endingAt: now)
+    func setPaused(
+        _ paused: Bool,
+        reason: PauseReason,
+        now: Date = Date(),
+        idleElapsed: TimeInterval = 0
+    ) {
+        if reason == .manual {
+            handleManualPause(paused, now: now)
+            return
+        }
+        handleSystemAway(paused, reason: reason, now: now, idleElapsed: idleElapsed)
+    }
+
+    func pauseFor(minutes: Int, now: Date = Date()) {
+        guard settings.hasAnyPlan else { return }
+        if snapshot.phase == .stopped {
+            beginWork(now: now)
+            resetAllHabitClocks(now: now)
+        }
+        let duration = TimeInterval(max(1, minutes) * 60)
+        if !snapshot.pauseReasons.contains(.manual) {
+            snapshot.pauseReasons.insert(.manual)
+            if snapshot.pausedAt == nil {
+                snapshot.pausedAt = now
             }
         }
+        snapshot.manualPauseUntil = now.addingTimeInterval(duration)
         delegate?.scheduleEngineDidChangeState(self)
     }
 
-    func toggleManualPause() {
+    func toggleManualPause(now: Date = Date()) {
+        guard settings.hasAnyPlan else { return }
         if snapshot.phase == .stopped {
-            resetWork()
+            resetWork(now: now)
             return
         }
-        setPaused(!snapshot.pauseReasons.contains(.manual), reason: .manual)
+        setPaused(!snapshot.pauseReasons.contains(.manual), reason: .manual, now: now)
     }
 
     func clearTransientPauseReasons(now: Date = Date()) {
@@ -287,7 +357,6 @@ final class ScheduleEngine {
     func stopSchedule(now: Date = Date()) {
         if case .resting = snapshot.phase {
             recordCurrentBreak(outcome: .cancelled, now: now)
-            deferUncompletedAttachedHabits(now: now)
             delegate?.scheduleEngine(self, didEndBreak: .cancelled)
         } else if case .habitResting = snapshot.phase {
             delegate?.scheduleEngine(self, didEndBreak: .cancelled)
@@ -301,8 +370,6 @@ final class ScheduleEngine {
         snapshot.currentBreakID = nil
         snapshot.currentBreakSource = nil
         snapshot.plannedBreakKind = nil
-        snapshot.attachedHabitIDs = []
-        snapshot.completedAttachedHabitIDs = []
         snapshot.suspendedWorkRemaining = nil
         snapshot.suspendedWorkDuration = nil
         delegate?.scheduleEngineDidChangeState(self)
@@ -316,23 +383,103 @@ final class ScheduleEngine {
         beginHabitBreak(habitID, source: .manual, now: now)
     }
 
+    /// Delays the active or upcoming eye/stand break.
+    func snoozeUpcomingBreak(minutes: Int = 5, now: Date = Date()) {
+        switch snapshot.phase {
+        case .resting:
+            snoozeCurrentBreak(minutes: minutes, now: now)
+        case .working, .snoozed:
+            guard settings.hasCadencePlan,
+                  snapshot.pauseReasons.isEmpty,
+                  let kind = nextScheduledBreakKind() else { return }
+            let extra = TimeInterval(max(1, minutes) * 60)
+            let remaining = snapshot.deadline.timeIntervalSince(now)
+            if remaining <= PreBreakNoticePolicy.leadSeconds {
+                // Advance cadence once when transitioning an upcoming scheduled
+                // work cycle into snoozed so repeated snoozes keep the same slot
+                // and completing the snoozed break advances normally.
+                if case .working = snapshot.phase {
+                    advanceCadence(for: kind)
+                }
+                snapshot.phase = .snoozed(kind)
+                snapshot.phaseStartedAt = now
+                snapshot.deadline = now.addingTimeInterval(extra)
+                snapshot.phaseDuration = extra
+                resetPauseState()
+                snapshot.plannedBreakKind = nil
+            } else {
+                snapshot.deadline = snapshot.deadline.addingTimeInterval(extra)
+                snapshot.phaseDuration += extra
+            }
+            delegate?.scheduleEngineDidChangeState(self)
+        case .habitResting, .stopped:
+            break
+        }
+    }
+
+    /// Skips the active or upcoming eye/stand break and logs its owed rest debt.
+    func skipUpcomingBreak(now: Date = Date(), calendar: Calendar = .current) {
+        switch snapshot.phase {
+        case .resting:
+            if snapshot.currentBreakSource == .manual {
+                endManualBreak(now: now)
+            } else {
+                skipBreak(now: now)
+            }
+        case .working, .snoozed:
+            guard settings.hasCadencePlan,
+                  snapshot.pauseReasons.isEmpty,
+                  let kind = nextScheduledBreakKind() else { return }
+            let isInNoticeWindow = snapshot.deadline.timeIntervalSince(now) <= PreBreakNoticePolicy.leadSeconds
+            let source: BreakSource = snapshot.phase == .working ? .scheduled : .snoozed
+            if source == .scheduled {
+                advanceCadence(for: kind)
+            }
+            let planned = settings.duration(for: kind)
+                + RestDebtPolicy.extraDuration(for: kind, debt: restDebt(now: now, calendar: calendar))
+            appendBreakRecord(BreakRecord(
+                id: UUID(),
+                kind: kind,
+                source: source,
+                startedAt: now,
+                endedAt: now,
+                plannedDuration: planned,
+                presentedDuration: 0,
+                outcome: .skipped
+            ))
+            if isInNoticeWindow {
+                snapshot.lastRestEndedAt = now
+                ensureHabitQuietGap(after: now, gap: effectiveGapAfterRest())
+            }
+            beginWork(now: now)
+            delegate?.scheduleEngineDidChangeState(self)
+        case .habitResting, .stopped:
+            break
+        }
+    }
+
     /// Logs one check-in amount for a habit and resets its independent cooldown clock.
-    /// If the habit is currently showing as a standalone overlay, closes it;
-    /// if attached to an active eye/stand break, marks it checked without ending the break.
-    func recordHabitCompletion(_ habitID: String, amount: Int? = nil, now: Date = Date()) {
+    /// When `sessionID` is provided (from a full-screen overlay), validates that
+    /// the session is still active so rapid double-clicks during fade-out cannot
+    /// double-log intake.
+    func recordHabitCompletion(
+        _ habitID: String,
+        amount: Int? = nil,
+        sessionID: UUID? = nil,
+        now: Date = Date()
+    ) {
+        if let sessionID {
+            guard case .habitResting(let activeHabitID) = snapshot.phase,
+                  activeHabitID == habitID,
+                  snapshot.currentBreakID == sessionID else { return }
+        }
         guard let config = settings.habitConfig(id: habitID) else { return }
         let resolvedAmount = max(1, amount ?? config.defaultAmount)
         appendHabitRecord(habitID: habitID, amount: resolvedAmount, at: now)
         resetHabitClock(habitID: habitID, interval: config.interval, now: now)
 
-        if snapshot.attachedHabitIDs.contains(habitID) {
-            snapshot.completedAttachedHabitIDs.insert(habitID)
-        }
-
         if case .habitResting(let activeHabitID) = snapshot.phase, activeHabitID == habitID {
-            restoreWorkAfterHabitBreak(now: now)
-            // Explicit check-in already gives visual feedback; use .cancelled
-            // outcome to avoid playing an end-of-break alarm on button click.
+            restoreWorkAfterHabitBreak(now: now, ensureBuffer: true)
             delegate?.scheduleEngine(self, didEndBreak: .cancelled)
         }
 
@@ -345,7 +492,6 @@ final class ScheduleEngine {
             $0.habitID == habitID && calendar.isDate($0.completedAt, inSameDayAs: now)
         }) else { return }
         snapshot.habitRecords.remove(at: index)
-        snapshot.completedAttachedHabitIDs.remove(habitID)
         delegate?.scheduleEngineDidChangeState(self)
     }
 
@@ -366,13 +512,6 @@ final class ScheduleEngine {
               snapshot.currentBreakSource != .manual else { return }
         recordCurrentBreak(outcome: .snoozed, now: now)
         let duration = TimeInterval(max(1, minutes) * 60)
-        // Push uncompleted attached habits slightly past the snooze so they
-        // re-attach when the snoozed break returns instead of firing solo.
-        for habitID in snapshot.attachedHabitIDs where !snapshot.completedAttachedHabitIDs.contains(habitID) {
-            var state = snapshot.habitStates[habitID] ?? HabitReminderRuntimeState(nextAt: now)
-            state.nextAt = max(state.nextAt, now.addingTimeInterval(duration))
-            snapshot.habitStates[habitID] = state
-        }
         snapshot.phase = .snoozed(kind)
         snapshot.phaseStartedAt = now
         snapshot.deadline = now.addingTimeInterval(duration)
@@ -381,13 +520,11 @@ final class ScheduleEngine {
         snapshot.currentBreakID = nil
         snapshot.currentBreakSource = nil
         snapshot.plannedBreakKind = nil
-        snapshot.attachedHabitIDs = []
-        snapshot.completedAttachedHabitIDs = []
         delegate?.scheduleEngine(self, didEndBreak: .snoozed)
         delegate?.scheduleEngineDidChangeState(self)
     }
 
-    func snoozeActiveHabitBreak(minutes: Int = HabitCoalescePolicy.snoozeMinutes, now: Date = Date()) {
+    func snoozeActiveHabitBreak(minutes: Int = HabitSpacingPolicy.snoozeMinutes, now: Date = Date()) {
         guard case .habitResting(let habitID) = snapshot.phase,
               snapshot.currentBreakSource != .manual else { return }
         let snoozeDuration = TimeInterval(max(1, minutes) * 60)
@@ -395,7 +532,7 @@ final class ScheduleEngine {
         state.nextAt = now.addingTimeInterval(snoozeDuration)
         state.isSnoozed = true
         snapshot.habitStates[habitID] = state
-        restoreWorkAfterHabitBreak(now: now)
+        restoreWorkAfterHabitBreak(now: now, ensureBuffer: true)
         delegate?.scheduleEngine(self, didEndBreak: .snoozed)
         delegate?.scheduleEngineDidChangeState(self)
     }
@@ -406,18 +543,43 @@ final class ScheduleEngine {
            let config = settings.habitConfig(id: habitID) {
             resetHabitClock(habitID: habitID, interval: config.interval, now: now)
         }
-        restoreWorkAfterHabitBreak(now: now)
+        restoreWorkAfterHabitBreak(now: now, ensureBuffer: true)
         let outcome: BreakOutcome = snapshot.currentBreakSource == .manual ? .cancelled : .skipped
         delegate?.scheduleEngine(self, didEndBreak: outcome)
         delegate?.scheduleEngineDidChangeState(self)
     }
 
     func tick(now: Date = Date(), calendar: Calendar = .current) {
-        guard snapshot.pauseReasons.isEmpty else {
+        if snapshot.pauseReasons.contains(.manual),
+           let until = snapshot.manualPauseUntil,
+           now >= until {
+            snapshot.manualPauseUntil = nil
+            // Resume at the scheduled `until` timestamp so relaunch downtime
+            // past `until` is not erroneously added onto deadlines.
+            handleManualPause(false, now: until)
+        }
+
+        guard snapshot.phase != .stopped else {
             delegate?.scheduleEngineDidTick(self)
             return
         }
-        guard snapshot.phase != .stopped else {
+
+        // Active eye/stand breaks keep counting down on wall time during system
+        // away (lock/sleep/idle) and only pause on explicit manual pause.
+        if case .resting = snapshot.phase {
+            if snapshot.pauseReasons.contains(.manual) {
+                delegate?.scheduleEngineDidTick(self)
+                return
+            }
+            if now >= snapshot.deadline {
+                completeRestAtDeadline(now: now)
+                return
+            }
+            delegate?.scheduleEngineDidTick(self)
+            return
+        }
+
+        guard snapshot.pauseReasons.isEmpty else {
             delegate?.scheduleEngineDidTick(self)
             return
         }
@@ -455,24 +617,242 @@ final class ScheduleEngine {
             }
             delegate?.scheduleEngineDidTick(self)
 
-        case .resting:
-            if now >= snapshot.deadline {
-                finishBreak(outcome: .completed, now: now)
-                return
-            }
-            delegate?.scheduleEngineDidTick(self)
-
         case .habitResting(let habitID):
             if now >= snapshot.deadline {
-                finishHabitBreakOnTimer(habitID: habitID, now: now)
+                dismissUnattendedHabitBreak(habitID: habitID, now: now)
                 return
             }
             delegate?.scheduleEngineDidTick(self)
 
-        case .stopped:
+        case .resting, .stopped:
             break
         }
     }
+
+    // MARK: - Pause & Away Semantics
+
+    private var activeSystemAwayReasons: Set<PauseReason> {
+        snapshot.pauseReasons.subtracting([.manual])
+    }
+
+    private var isRestingPhase: Bool {
+        if case .resting = snapshot.phase { return true }
+        return false
+    }
+
+    private func handleManualPause(_ paused: Bool, now: Date) {
+        if paused {
+            guard snapshot.pauseReasons.insert(.manual).inserted else { return }
+            if snapshot.pausedAt == nil { snapshot.pausedAt = now }
+        } else {
+            snapshot.manualPauseUntil = nil
+            guard snapshot.pauseReasons.remove(.manual) != nil else { return }
+            if (snapshot.pauseReasons.isEmpty || isRestingPhase), let pausedAt = snapshot.pausedAt {
+                let delta = max(0, now.timeIntervalSince(pausedAt))
+                snapshot.deadline = snapshot.deadline.addingTimeInterval(delta)
+                shiftHabitDeadlines(by: delta)
+                snapshot.pausedAt = nil
+            }
+        }
+        delegate?.scheduleEngineDidChangeState(self)
+    }
+
+    private func handleSystemAway(
+        _ away: Bool,
+        reason: PauseReason,
+        now: Date,
+        idleElapsed: TimeInterval
+    ) {
+        switch snapshot.phase {
+        case .stopped:
+            if !away {
+                snapshot.pauseReasons.remove(reason)
+            }
+            return
+
+        case .resting:
+            handleAwayDuringRest(away, reason: reason, now: now, idleElapsed: idleElapsed)
+
+        case .habitResting(let habitID):
+            handleAwayDuringHabit(away, habitID: habitID, reason: reason, now: now, idleElapsed: idleElapsed)
+
+        case .working, .snoozed:
+            handleAwayDuringWork(away, reason: reason, now: now, idleElapsed: idleElapsed)
+        }
+    }
+
+    /// Eye/stand breaks keep counting down on real wall time during lock, sleep
+    /// or idle. Active system away reasons are preserved so if the break ends
+    /// while the user is still away, the following work cycle stays paused until
+    /// every away reason clears.
+    private func handleAwayDuringRest(
+        _ away: Bool,
+        reason: PauseReason,
+        now: Date,
+        idleElapsed: TimeInterval
+    ) {
+        if away {
+            guard snapshot.pauseReasons.insert(reason).inserted else { return }
+            if snapshot.awayStartedAt == nil {
+                snapshot.awayStartedAt = now.addingTimeInterval(-max(0, idleElapsed))
+            }
+            delegate?.scheduleEngineDidChangeState(self)
+            return
+        }
+
+        guard snapshot.pauseReasons.remove(reason) != nil else { return }
+
+        // If another system away reason (e.g. still locked after wake) remains,
+        // wait until the user actually returns; settle the break into paused work
+        // if it already elapsed in the meantime.
+        if !activeSystemAwayReasons.isEmpty {
+            if !snapshot.pauseReasons.contains(.manual), now >= snapshot.deadline {
+                completeRestAtDeadline(now: now)
+                return
+            }
+            delegate?.scheduleEngineDidChangeState(self)
+            return
+        }
+
+        // All system away reasons have cleared.
+        if !snapshot.pauseReasons.contains(.manual), now >= snapshot.deadline {
+            let awayStart = snapshot.awayStartedAt
+            let breakEndAt = snapshot.deadline
+            recordCurrentBreak(outcome: .completed, now: breakEndAt)
+            snapshot.lastRestEndedAt = now
+            if let awayStart {
+                let awayDuration = max(0, now.timeIntervalSince(awayStart))
+                if awayDuration >= RestDebtPolicy.debtClearThreshold {
+                    appendAwayPeriod(AwayPeriod(startedAt: awayStart, endedAt: now))
+                    snapshot.scheduledEyeBreaksSinceStand = 0
+                }
+                if awayDuration >= RestDebtPolicy.workResetThreshold {
+                    shiftHabitDeadlines(by: awayDuration)
+                }
+            }
+            ensureHabitQuietGap(after: now, gap: effectiveGapAfterRest())
+            beginWork(now: now)
+            delegate?.scheduleEngine(self, didEndBreak: .cancelled)
+            delegate?.scheduleEngineDidChangeState(self)
+        } else {
+            // Returned before the break ended (or manual pause held the break).
+            snapshot.awayStartedAt = nil
+            delegate?.scheduleEngineDidChangeState(self)
+        }
+    }
+
+    /// Settles an active eye/stand break that has reached its deadline.
+    /// When system away reasons are still active (e.g. Mac remained awake while
+    /// locked), preserves those reasons and enters paused `.working` so the
+    /// schedule does not tick behind the lock screen and unlock settles cleanly.
+    private func completeRestAtDeadline(now: Date) {
+        let carriedSystemAway = activeSystemAwayReasons
+        if carriedSystemAway.isEmpty {
+            finishBreak(outcome: .completed, now: now)
+            return
+        }
+
+        let carriedAwayStart = snapshot.awayStartedAt
+        let breakEndAt = snapshot.deadline
+        recordCurrentBreak(outcome: .completed, now: breakEndAt)
+        snapshot.lastRestEndedAt = breakEndAt
+        ensureHabitQuietGap(after: breakEndAt, gap: effectiveGapAfterRest())
+        beginWork(now: breakEndAt)
+        snapshot.pauseReasons = carriedSystemAway
+        snapshot.pausedAt = breakEndAt
+        snapshot.awayStartedAt = carriedAwayStart ?? breakEndAt
+        // Dismiss overlay silently without playing a chime behind the lock screen.
+        delegate?.scheduleEngine(self, didEndBreak: .cancelled)
+        delegate?.scheduleEngineDidChangeState(self)
+    }
+
+    /// Locking, sleeping or going idle during a standalone water overlay closes
+    /// it quietly without logging intake so unconsumed water is never auto-logged.
+    private func handleAwayDuringHabit(
+        _ away: Bool,
+        habitID: String,
+        reason: PauseReason,
+        now: Date,
+        idleElapsed: TimeInterval
+    ) {
+        guard away else {
+            snapshot.pauseReasons.remove(reason)
+            return
+        }
+        if snapshot.currentBreakSource != .manual {
+            let deferMinutes = reason == .idle
+                ? HabitSpacingPolicy.snoozeMinutes
+                : HabitSpacingPolicy.lockDeferMinutes
+            var state = snapshot.habitStates[habitID] ?? HabitReminderRuntimeState(nextAt: now)
+            state.nextAt = max(state.nextAt, now.addingTimeInterval(TimeInterval(deferMinutes * 60)))
+            state.isSnoozed = true
+            snapshot.habitStates[habitID] = state
+        }
+
+        restoreWorkAfterHabitBreak(now: now, ensureBuffer: false)
+        delegate?.scheduleEngine(self, didEndBreak: .cancelled)
+
+        snapshot.pauseReasons.insert(reason)
+        if snapshot.pausedAt == nil {
+            snapshot.pausedAt = now
+        }
+        if snapshot.awayStartedAt == nil {
+            snapshot.awayStartedAt = now.addingTimeInterval(-max(0, idleElapsed))
+        }
+        delegate?.scheduleEngineDidChangeState(self)
+    }
+
+    private func handleAwayDuringWork(
+        _ away: Bool,
+        reason: PauseReason,
+        now: Date,
+        idleElapsed: TimeInterval
+    ) {
+        if away {
+            guard snapshot.pauseReasons.insert(reason).inserted else { return }
+            if snapshot.pausedAt == nil { snapshot.pausedAt = now }
+            if snapshot.awayStartedAt == nil {
+                snapshot.awayStartedAt = now.addingTimeInterval(-max(0, idleElapsed))
+            }
+            delegate?.scheduleEngineDidChangeState(self)
+            return
+        }
+
+        guard snapshot.pauseReasons.remove(reason) != nil else { return }
+        if activeSystemAwayReasons.isEmpty {
+            let awayStart = snapshot.awayStartedAt
+            snapshot.awayStartedAt = nil
+            let awayDuration = awayStart.map { max(0, now.timeIntervalSince($0)) } ?? 0
+
+            if awayDuration >= RestDebtPolicy.debtClearThreshold, let awayStart {
+                appendAwayPeriod(AwayPeriod(startedAt: awayStart, endedAt: now))
+                snapshot.scheduledEyeBreaksSinceStand = 0
+                if snapshot.pauseReasons.isEmpty {
+                    let shift = snapshot.pausedAt.map { max(0, now.timeIntervalSince($0)) } ?? awayDuration
+                    shiftHabitDeadlines(by: shift)
+                    ensureHabitQuietGap(after: now, gap: effectiveGapAfterRest())
+                    beginWork(now: now)
+                }
+            } else if awayDuration >= RestDebtPolicy.workResetThreshold {
+                // Short away (>= 5 min, < 30 min): natural rest resets the focus
+                // countdown without clearing earlier rest debt.
+                if snapshot.pauseReasons.isEmpty {
+                    let shift = snapshot.pausedAt.map { max(0, now.timeIntervalSince($0)) } ?? awayDuration
+                    shiftHabitDeadlines(by: shift)
+                    ensureHabitQuietGap(after: now, gap: effectiveGapAfterRest())
+                    beginWork(now: now)
+                }
+            } else if snapshot.pauseReasons.isEmpty, let pausedAt = snapshot.pausedAt {
+                let delta = max(0, now.timeIntervalSince(pausedAt))
+                snapshot.deadline = snapshot.deadline.addingTimeInterval(delta)
+                shiftHabitDeadlines(by: delta)
+                snapshot.pausedAt = nil
+            }
+        }
+        delegate?.scheduleEngineDidChangeState(self)
+    }
+
+    // MARK: - Internal Transitions
 
     private func normalizeRestoredSnapshot(referenceDate: Date) {
         snapshot.scheduledEyeBreaksSinceStand = max(0, snapshot.scheduledEyeBreaksSinceStand)
@@ -498,9 +878,6 @@ final class ScheduleEngine {
                 snapshot.plannedBreakKind = chooseNextScheduledBreak()
             }
         case .resting(let kind):
-            // Older snapshots did not persist a break identity or source. Treat
-            // an already-visible legacy break as the scheduled break for this
-            // cycle so relaunching cannot display the same kind a second time.
             if snapshot.currentBreakID == nil {
                 snapshot.currentBreakID = UUID()
                 snapshot.currentBreakSource = .scheduled
@@ -531,8 +908,6 @@ final class ScheduleEngine {
                     nextAt: now.addingTimeInterval(config.interval)
                 )
             } else if let old, (!old.enabled && config.enabled) || old.intervalMinutes != config.intervalMinutes {
-                // Re-enabling or changing interval anchors from now so toggling
-                // settings does not trigger an unexpected immediate popup.
                 var state = snapshot.habitStates[config.id]!
                 state.nextAt = now.addingTimeInterval(config.interval)
                 state.isSnoozed = false
@@ -561,15 +936,15 @@ final class ScheduleEngine {
         snapshot.phaseDuration = duration
         resetPauseState()
         if source != .snoozed || snapshot.currentContentID == nil {
-            snapshot.currentContentID = selectContent(for: kind)?.id
+            let chosen = selectNextContent(for: kind)
+            snapshot.currentContentID = chosen?.id
+            if let id = chosen?.id {
+                snapshot.lastBreakContentIDs[kind.rawValue] = id
+            }
         }
         snapshot.currentBreakID = UUID()
         snapshot.currentBreakSource = source
         snapshot.plannedBreakKind = nil
-        snapshot.completedAttachedHabitIDs = []
-        snapshot.attachedHabitIDs = source == .manual
-            ? []
-            : habitsToCoalesce(at: now, calendar: calendar)
         delegate?.scheduleEngine(self, didEnterBreak: kind)
         delegate?.scheduleEngineDidChangeState(self)
     }
@@ -578,8 +953,6 @@ final class ScheduleEngine {
         guard !snapshot.phase.isOverlayActive,
               let config = settings.habitConfig(id: habitID) else { return }
 
-        // Preserve remaining focus time so a short standalone habit check-in
-        // never wipes out a long in-progress work cycle.
         if case .working = snapshot.phase, settings.hasCadencePlan {
             let reference = snapshot.pausedAt ?? now
             snapshot.suspendedWorkRemaining = max(1, snapshot.deadline.timeIntervalSince(reference))
@@ -589,8 +962,8 @@ final class ScheduleEngine {
             snapshot.suspendedWorkDuration = nil
         }
 
-        let duration = config.overlayDuration
-        let content = selectHabitContent(for: config)
+        let timeout = HabitSpacingPolicy.unattendedTimeout
+        let content = selectNextHabitContent(for: config)
         var state = snapshot.habitStates[habitID] ?? HabitReminderRuntimeState(nextAt: now.addingTimeInterval(config.interval))
         state.lastContentID = content?.id
         state.isSnoozed = false
@@ -598,36 +971,40 @@ final class ScheduleEngine {
 
         snapshot.phase = .habitResting(habitID)
         snapshot.phaseStartedAt = now
-        snapshot.deadline = now.addingTimeInterval(duration)
-        snapshot.phaseDuration = duration
+        snapshot.deadline = now.addingTimeInterval(timeout)
+        snapshot.phaseDuration = timeout
         resetPauseState()
         snapshot.currentContentID = content?.id
         snapshot.currentBreakID = UUID()
         snapshot.currentBreakSource = source
-        snapshot.attachedHabitIDs = []
-        snapshot.completedAttachedHabitIDs = []
         delegate?.scheduleEngine(self, didEnterHabit: habitID)
         delegate?.scheduleEngineDidChangeState(self)
     }
 
-    private func finishHabitBreakOnTimer(habitID: String, now: Date) {
-        if let config = settings.habitConfig(id: habitID) {
-            appendHabitRecord(habitID: habitID, amount: max(1, config.defaultAmount), at: now)
-            resetHabitClock(habitID: habitID, interval: config.interval, now: now)
+    /// Dismisses an unattended water overlay after timeout without logging intake.
+    private func dismissUnattendedHabitBreak(habitID: String, now: Date) {
+        if snapshot.currentBreakSource != .manual {
+            var state = snapshot.habitStates[habitID] ?? HabitReminderRuntimeState(nextAt: now)
+            state.nextAt = now.addingTimeInterval(TimeInterval(HabitSpacingPolicy.snoozeMinutes * 60))
+            state.isSnoozed = true
+            snapshot.habitStates[habitID] = state
         }
-        restoreWorkAfterHabitBreak(now: now)
-        delegate?.scheduleEngine(self, didEndBreak: .completed)
+        restoreWorkAfterHabitBreak(now: now, ensureBuffer: true)
+        delegate?.scheduleEngine(self, didEndBreak: .cancelled)
         delegate?.scheduleEngineDidChangeState(self)
     }
 
-    private func restoreWorkAfterHabitBreak(now: Date) {
+    private func restoreWorkAfterHabitBreak(now: Date, ensureBuffer: Bool) {
         if settings.hasCadencePlan,
            let remaining = snapshot.suspendedWorkRemaining,
            let duration = snapshot.suspendedWorkDuration {
+            let buffer = effectivePostHabitWorkBuffer(forWorkDuration: duration)
+            let adjustedRemaining = ensureBuffer ? max(remaining, buffer) : remaining
+            let adjustedDuration = max(duration, adjustedRemaining)
             snapshot.phase = .working
-            snapshot.phaseStartedAt = now.addingTimeInterval(-(max(0, duration - remaining)))
-            snapshot.deadline = now.addingTimeInterval(remaining)
-            snapshot.phaseDuration = duration
+            snapshot.phaseStartedAt = now.addingTimeInterval(-(max(0, adjustedDuration - adjustedRemaining)))
+            snapshot.deadline = now.addingTimeInterval(adjustedRemaining)
+            snapshot.phaseDuration = adjustedDuration
             resetPauseState()
             snapshot.currentContentID = nil
             snapshot.currentBreakID = nil
@@ -642,22 +1019,11 @@ final class ScheduleEngine {
 
     private func finishBreak(outcome: BreakOutcome, now: Date) {
         recordCurrentBreak(outcome: outcome, now: now)
-        deferUncompletedAttachedHabits(now: now)
+        snapshot.lastRestEndedAt = now
+        ensureHabitQuietGap(after: now, gap: effectiveGapAfterRest())
         beginWork(now: now)
         delegate?.scheduleEngine(self, didEndBreak: outcome)
         delegate?.scheduleEngineDidChangeState(self)
-    }
-
-    private func deferUncompletedAttachedHabits(now: Date) {
-        let snooze = TimeInterval(HabitCoalescePolicy.snoozeMinutes * 60)
-        for habitID in snapshot.attachedHabitIDs where !snapshot.completedAttachedHabitIDs.contains(habitID) {
-            var state = snapshot.habitStates[habitID] ?? HabitReminderRuntimeState(nextAt: now)
-            state.nextAt = max(state.nextAt, now.addingTimeInterval(snooze))
-            state.isSnoozed = true
-            snapshot.habitStates[habitID] = state
-        }
-        snapshot.attachedHabitIDs = []
-        snapshot.completedAttachedHabitIDs = []
     }
 
     private func beginWork(now: Date) {
@@ -671,29 +1037,44 @@ final class ScheduleEngine {
         snapshot.currentBreakID = nil
         snapshot.currentBreakSource = nil
         snapshot.plannedBreakKind = chooseNextScheduledBreak()
-        snapshot.attachedHabitIDs = []
-        snapshot.completedAttachedHabitIDs = []
         snapshot.suspendedWorkRemaining = nil
         snapshot.suspendedWorkDuration = nil
     }
 
-    private func habitsToCoalesce(at now: Date, calendar: Calendar) -> [String] {
-        let cutoff = now.addingTimeInterval(HabitCoalescePolicy.leadWindow)
-        return settings.habitReminders.compactMap { config in
-            guard config.enabled,
-                  !isHabitGoalMet(config.id, now: now, calendar: calendar),
-                  let state = snapshot.habitStates[config.id],
-                  state.nextAt <= cutoff else { return nil }
-            return config.id
-        }
+    /// Adaptive spacing windows guarantee that short work intervals (<= 7 min)
+    /// always retain a non-empty slot for standalone hydration overlays while
+    /// standard work intervals (>= 8 min) keep the full 5 min / 2 min spacing.
+    private func effectiveLeadBeforeRest() -> TimeInterval {
+        let workDuration = TimeInterval(max(1, settings.workMinutes) * 60)
+        return min(HabitSpacingPolicy.minLeadBeforeRest, workDuration * 0.25)
     }
 
+    private func effectiveGapAfterRest() -> TimeInterval {
+        let workDuration = TimeInterval(max(1, settings.workMinutes) * 60)
+        let lead = effectiveLeadBeforeRest()
+        let minimumWindow = min(60, workDuration * 0.5)
+        return min(HabitSpacingPolicy.minGapAfterRest, max(0, workDuration - lead - minimumWindow))
+    }
+
+    private func effectivePostHabitWorkBuffer(forWorkDuration duration: TimeInterval) -> TimeInterval {
+        min(HabitSpacingPolicy.postHabitWorkBuffer, max(15, duration * 0.25))
+    }
+
+    /// Finds the next standalone due habit while enforcing spacing around
+    /// eye/stand breaks so hydration always opens as its own full-screen overlay
+    /// without firing back-to-back against a rest break.
     private func nextStandaloneDueHabit(now: Date, calendar: Calendar) -> String? {
-        // When eye/stand is active and the next break is close, defer standalone
-        // habit popups so they coalesce into that break without back-to-back overlays.
         if settings.hasCadencePlan {
+            let gapAfterRest = effectiveGapAfterRest()
+            if let lastRestEnd = snapshot.lastRestEndedAt {
+                let earliestAllowed = lastRestEnd.addingTimeInterval(gapAfterRest)
+                if now < earliestAllowed {
+                    deferDueHabits(until: earliestAllowed, now: now, calendar: calendar)
+                    return nil
+                }
+            }
             let untilNextBreak = snapshot.deadline.timeIntervalSince(now)
-            if untilNextBreak <= HabitCoalescePolicy.deferWindow {
+            if untilNextBreak <= effectiveLeadBeforeRest() {
                 return nil
             }
         }
@@ -707,6 +1088,26 @@ final class ScheduleEngine {
             }
             .min { $0.nextAt < $1.nextAt }?
             .id
+    }
+
+    private func deferDueHabits(until target: Date, now: Date, calendar: Calendar) {
+        for config in settings.habitReminders {
+            guard config.enabled,
+                  !isHabitGoalMet(config.id, now: now, calendar: calendar),
+                  var state = snapshot.habitStates[config.id],
+                  state.nextAt <= now else { continue }
+            state.nextAt = max(state.nextAt, target)
+            snapshot.habitStates[config.id] = state
+        }
+    }
+
+    private func ensureHabitQuietGap(after now: Date, gap: TimeInterval) {
+        let earliest = now.addingTimeInterval(gap)
+        for config in settings.habitReminders where config.enabled {
+            guard var state = snapshot.habitStates[config.id], state.nextAt < earliest else { continue }
+            state.nextAt = earliest
+            snapshot.habitStates[config.id] = state
+        }
     }
 
     private func earliestActiveHabit(
@@ -751,23 +1152,24 @@ final class ScheduleEngine {
         }
     }
 
-    /// Drops any in-progress pause without crediting it: the schedule moved on
-    /// (a break started or ended, or the schedule stopped) while paused.
     private func resetPauseState() {
         snapshot.pauseReasons = []
         snapshot.pausedAt = nil
+        snapshot.manualPauseUntil = nil
         snapshot.awayStartedAt = nil
     }
 
-    /// Closes the current away span. Only spans long enough to count as real
-    /// rest are kept; shorter ones (a quick lock, a short idle) are dropped.
-    private func recordAwayPeriod(endingAt now: Date) {
-        guard let startedAt = snapshot.awayStartedAt else { return }
-        snapshot.awayStartedAt = nil
-        guard now.timeIntervalSince(startedAt) >= RestDebtPolicy.awayCreditThreshold else { return }
-        snapshot.awayPeriods.append(AwayPeriod(startedAt: startedAt, endedAt: now))
+    private func appendAwayPeriod(_ period: AwayPeriod) {
+        snapshot.awayPeriods.append(period)
         if snapshot.awayPeriods.count > 60 {
             snapshot.awayPeriods.removeFirst(snapshot.awayPeriods.count - 60)
+        }
+    }
+
+    private func appendBreakRecord(_ record: BreakRecord) {
+        snapshot.recentBreaks.append(record)
+        if snapshot.recentBreaks.count > 120 {
+            snapshot.recentBreaks.removeFirst(snapshot.recentBreaks.count - 120)
         }
     }
 
@@ -778,7 +1180,7 @@ final class ScheduleEngine {
             snapshot.phaseDuration,
             max(0, now.timeIntervalSince(snapshot.phaseStartedAt))
         )
-        snapshot.recentBreaks.append(BreakRecord(
+        appendBreakRecord(BreakRecord(
             id: id,
             kind: kind,
             source: snapshot.currentBreakSource ?? .manual,
@@ -788,9 +1190,6 @@ final class ScheduleEngine {
             presentedDuration: elapsed,
             outcome: outcome
         ))
-        if snapshot.recentBreaks.count > 120 {
-            snapshot.recentBreaks.removeFirst(snapshot.recentBreaks.count - 120)
-        }
     }
 
     private func chooseNextScheduledBreak() -> BreakKind? {
@@ -810,21 +1209,24 @@ final class ScheduleEngine {
         }
     }
 
-    private func selectContent(for kind: BreakKind) -> BreakContent? {
+    private func selectNextContent(for kind: BreakKind) -> BreakContent? {
         let values = settings.contents(for: kind)
         guard !values.isEmpty else { return nil }
-        if values.count == 1 { return values[0] }
-        let alternatives = values.filter { $0.id != snapshot.currentContentID }
-        return alternatives.randomElement() ?? values.randomElement()
+        let previousID = snapshot.lastBreakContentIDs[kind.rawValue]
+        if let previousID, let idx = values.firstIndex(where: { $0.id == previousID }) {
+            return values[(idx + 1) % values.count]
+        }
+        return values[0]
     }
 
-    private func selectHabitContent(for config: HabitReminderConfig) -> BreakContent? {
+    private func selectNextHabitContent(for config: HabitReminderConfig) -> BreakContent? {
         let values = config.enabledContents()
         guard !values.isEmpty else { return nil }
-        if values.count == 1 { return values[0] }
         let previousID = snapshot.habitStates[config.id]?.lastContentID
-        let alternatives = values.filter { $0.id != previousID }
-        return alternatives.randomElement() ?? values.randomElement()
+        if let previousID, let idx = values.firstIndex(where: { $0.id == previousID }) {
+            return values[(idx + 1) % values.count]
+        }
+        return values[0]
     }
 
     private func currentContent() -> BreakContent? {

@@ -289,26 +289,27 @@ import Testing
     engine.skipBreak(now: skippedAt)
     #expect(engine.restDebt(now: skippedAt) == 298)
 
-    let shortLockAt = skippedAt.addingTimeInterval(10)
-    engine.setPaused(true, reason: .screenLocked, now: shortLockAt)
-    engine.setPaused(false, reason: .screenLocked, now: shortLockAt.addingTimeInterval(5 * 60))
+    let shortAwayAt = skippedAt.addingTimeInterval(10)
+    engine.setPaused(true, reason: .screenLocked, now: shortAwayAt)
+    engine.setPaused(false, reason: .screenLocked, now: shortAwayAt.addingTimeInterval(10 * 60))
     #expect(engine.snapshot.awayPeriods.isEmpty)
-    #expect(engine.restDebt(now: shortLockAt.addingTimeInterval(5 * 60)) == 298)
+    #expect(engine.snapshot.phase == .working)
+    #expect(engine.snapshot.phaseDuration == 60)
+    #expect(engine.restDebt(now: shortAwayAt.addingTimeInterval(10 * 60)) == 298)
 
-    let manualPauseAt = shortLockAt.addingTimeInterval(6 * 60)
+    let manualPauseAt = shortAwayAt.addingTimeInterval(11 * 60)
     engine.setPaused(true, reason: .manual, now: manualPauseAt)
-    engine.setPaused(false, reason: .manual, now: manualPauseAt.addingTimeInterval(20 * 60))
+    engine.setPaused(false, reason: .manual, now: manualPauseAt.addingTimeInterval(35 * 60))
     #expect(engine.snapshot.awayPeriods.isEmpty)
+    #expect(engine.restDebt(now: manualPauseAt.addingTimeInterval(35 * 60)) == 298)
 
-    let awayAt = manualPauseAt.addingTimeInterval(21 * 60)
-    engine.setPaused(true, reason: .idle, now: awayAt)
-    engine.setPaused(true, reason: .screenLocked, now: awayAt.addingTimeInterval(60))
-    engine.setPaused(false, reason: .idle, now: awayAt.addingTimeInterval(10 * 60))
-    #expect(engine.snapshot.awayStartedAt == awayAt)
-    let backAt = awayAt.addingTimeInterval(16 * 60)
-    engine.setPaused(false, reason: .screenLocked, now: backAt)
+    let longAwayAt = manualPauseAt.addingTimeInterval(36 * 60)
+    engine.setPaused(true, reason: .idle, now: longAwayAt)
+    let backAt = longAwayAt.addingTimeInterval(35 * 60)
+    engine.setPaused(false, reason: .idle, now: backAt)
 
-    #expect(engine.snapshot.awayPeriods == [AwayPeriod(startedAt: awayAt, endedAt: backAt)])
+    #expect(engine.snapshot.awayPeriods == [AwayPeriod(startedAt: longAwayAt, endedAt: backAt)])
+    #expect(engine.snapshot.phaseDuration == 60)
     #expect(engine.restDebt(now: backAt) == 0)
 }
 
@@ -351,13 +352,12 @@ import Testing
     let session = engine.activeBreakSession(now: engine.snapshot.phaseStartedAt)
     #expect(session?.restDebt == 596)
     #expect(session?.extendedBy == 20)
-    #expect(session?.delaysSkip == true)
     engine.tick(now: engine.snapshot.deadline.addingTimeInterval(1))
     #expect(engine.restDebt(now: engine.snapshot.phaseStartedAt) == 556)
 
     engine.startBreak(.stand, now: engine.snapshot.phaseStartedAt.addingTimeInterval(5))
     #expect(engine.snapshot.phaseDuration == 300)
-    #expect(engine.activeBreakSession()?.delaysSkip == false)
+    #expect(engine.activeBreakSession()?.extendedBy == 0)
 }
 
 @MainActor
@@ -391,7 +391,7 @@ import Testing
     engine.tick(now: engine.snapshot.deadline.addingTimeInterval(1))
 
     #expect(engine.snapshot.phaseDuration == 20)
-    #expect(engine.activeBreakSession()?.delaysSkip == false)
+    #expect(engine.activeBreakSession()?.extendedBy == 0)
 }
 
 @Test func restDebtPolicyStepsAreCapped() {
@@ -588,10 +588,7 @@ import Testing
         }
         .frame(width: display.size.width, height: display.size.height)
 
-        let renderer = ImageRenderer(content: view)
-        renderer.proposedSize = ProposedViewSize(display.size)
-        renderer.scale = 2
-        let image = try #require(renderer.nsImage)
+        let image = try renderAppKitSnapshot(view, size: display.size)
 
         #expect(image.size == display.size)
 
@@ -630,9 +627,7 @@ import Testing
         }
         .frame(width: size.width, height: size.height)
 
-        let renderer = ImageRenderer(content: view)
-        renderer.proposedSize = ProposedViewSize(size)
-        let image = try #require(renderer.nsImage)
+        let image = try renderAppKitSnapshot(view, size: size)
         #expect(image.size == size)
 
         if let outputDirectory {
@@ -864,20 +859,26 @@ private func edgeStripIsUniform(_ bitmap: NSBitmapImageRep, leading: Bool) -> Bo
         ("menu-snoozed", snoozed),
         ("menu-stopped", stopped)
     ]
-    let size = CGSize(
-        width: MenuPopoverMetrics.width,
-        height: MenuPopoverMetrics.height
-    )
 
+    var measuredHeights: [String: CGFloat] = [:]
     for variant in variants {
-        let view = MenuPopoverView(
+        let content = MenuPopoverView(
             engine: variant.engine,
             settings: variant.engine.settings,
             openSettings: {}
         )
         .environment(\.colorScheme, .light)
-        .frame(width: size.width, height: size.height)
 
+        let measureHost = NSHostingView(rootView: content)
+        measureHost.layoutSubtreeIfNeeded()
+        let fitted = measureHost.fittingSize
+        let size = CGSize(
+            width: MenuPopoverMetrics.width,
+            height: max(200, ceil(fitted.height))
+        )
+        measuredHeights[variant.name] = size.height
+
+        let view = content.frame(width: size.width, height: size.height)
         let image = try renderAppKitSnapshot(view, size: size)
         #expect(image.size == size)
 
@@ -887,6 +888,8 @@ private func edgeStripIsUniform(_ bitmap: NSBitmapImageRep, leading: Bool) -> Bo
             try writePNG(image, to: output)
         }
     }
+
+    #expect((measuredHeights["menu-running"] ?? 0) > (measuredHeights["menu-stopped"] ?? 0))
 }
 
 @MainActor
@@ -1026,54 +1029,88 @@ private func edgeStripIsUniform(_ bitmap: NSBitmapImageRep, leading: Bool) -> Bo
     #expect(engine.snapshot.phase == .habitResting(BuiltInHabitID.water))
     #expect(engine.activeHabitSession(now: dueAt)?.config.id == BuiltInHabitID.water)
 
-    let finishedAt = dueAt.addingTimeInterval(15)
+    let finishedAt = dueAt.addingTimeInterval(HabitSpacingPolicy.unattendedTimeout)
     engine.tick(now: finishedAt)
     #expect(engine.snapshot.phase == .working)
-    #expect(engine.todayHabitTotal(for: BuiltInHabitID.water, now: finishedAt) == 420)
-    #expect(engine.snapshot.habitStates[BuiltInHabitID.water]?.nextAt == finishedAt.addingTimeInterval(45 * 60))
+    #expect(engine.todayHabitTotal(for: BuiltInHabitID.water, now: finishedAt) == 0)
+    #expect(engine.snapshot.habitStates[BuiltInHabitID.water]?.nextAt == finishedAt.addingTimeInterval(10 * 60))
+
+    let checkedInAt = finishedAt.addingTimeInterval(1)
+    engine.recordHabitCompletion(BuiltInHabitID.water, amount: 420, now: checkedInAt)
+    #expect(engine.todayHabitTotal(for: BuiltInHabitID.water, now: checkedInAt) == 420)
+    #expect(engine.snapshot.habitStates[BuiltInHabitID.water]?.nextAt == checkedInAt.addingTimeInterval(45 * 60))
 }
 
 @MainActor
-@Test func waterReminderCoalescesIntoNearbyEyeBreakWithoutEndingIt() {
+@Test func awayDuringWorkUsesThreeMinuteResumeAndTenMinuteResetSemantics() {
     var settings = AppSettings.default
     settings.workMinutes = 20
-    settings.waterReminder.enabled = true
-    settings.waterReminder.intervalMinutes = 23
+    settings.eyeEnabled = false
+    settings.standBreakMinutes = 5
     let start = Date(timeIntervalSince1970: 410_000)
-    let engine = ScheduleEngine(settings: settings, now: start)
+    let engine = ScheduleEngine(settings: settings, snapshot: ScheduleSnapshot(
+        phase: .working,
+        phaseStartedAt: start,
+        deadline: start.addingTimeInterval(20 * 60),
+        phaseDuration: 20 * 60,
+        recentBreaks: [BreakRecord(
+            id: UUID(), kind: .stand, source: .scheduled,
+            startedAt: start.addingTimeInterval(-400), endedAt: start.addingTimeInterval(-398),
+            plannedDuration: 300, presentedDuration: 2, outcome: .skipped
+        )]
+    ))
+    let debt = engine.restDebt(now: start)
 
-    // At 20m, water is 3m away (within 5m lead window) so it attaches to the eye break.
-    let breakAt = start.addingTimeInterval(20 * 60)
-    engine.tick(now: breakAt)
-    #expect(engine.snapshot.phase == .resting(.eye))
-    #expect(engine.activeBreakSession(now: breakAt)?.attachedHabits.map(\.id) == [BuiltInHabitID.water])
+    let shortAwayAt = start.addingTimeInterval(5 * 60)
+    engine.setPaused(true, reason: .screenLocked, now: shortAwayAt)
+    engine.setPaused(false, reason: .screenLocked, now: shortAwayAt.addingTimeInterval(3 * 60))
+    #expect(engine.snapshot.deadline == start.addingTimeInterval(23 * 60))
+    #expect(engine.restDebt(now: shortAwayAt.addingTimeInterval(3 * 60)) == debt)
 
-    let drinkAt = breakAt.addingTimeInterval(4)
-    engine.recordHabitCompletion(BuiltInHabitID.water, amount: 350, now: drinkAt)
-    #expect(engine.snapshot.phase == .resting(.eye))
-    #expect(engine.isAttachedHabitCompleted(BuiltInHabitID.water))
-    #expect(engine.todayHabitTotal(for: BuiltInHabitID.water, now: drinkAt) == 350)
-    #expect(engine.snapshot.habitStates[BuiltInHabitID.water]?.nextAt == drinkAt.addingTimeInterval(23 * 60))
+    let mediumAwayAt = shortAwayAt.addingTimeInterval(4 * 60)
+    engine.setPaused(true, reason: .screenLocked, now: mediumAwayAt)
+    let mediumReturn = mediumAwayAt.addingTimeInterval(10 * 60)
+    engine.setPaused(false, reason: .screenLocked, now: mediumReturn)
+    #expect(engine.snapshot.phase == .working)
+    #expect(engine.snapshot.phaseDuration == 20 * 60)
+    #expect(engine.snapshot.deadline == mediumReturn.addingTimeInterval(20 * 60))
+    #expect(engine.restDebt(now: mediumReturn) == debt)
 }
 
 @MainActor
-@Test func waterReminderDefersWhenUpcomingBreakIsWithinDeferWindow() {
+@Test func longAwayClearsDebtResetsCadenceAndNewSkipsAccumulateAgain() {
     var settings = AppSettings.default
-    settings.workMinutes = 20
-    settings.waterReminder.enabled = true
-    settings.waterReminder.intervalMinutes = 12
+    settings.workMinutes = 1
+    settings.eyeEnabled = false
+    settings.standBreakMinutes = 5
     let start = Date(timeIntervalSince1970: 420_000)
-    let engine = ScheduleEngine(settings: settings, now: start)
+    let engine = ScheduleEngine(settings: settings, snapshot: ScheduleSnapshot(
+        phase: .working,
+        phaseStartedAt: start,
+        deadline: start.addingTimeInterval(60),
+        phaseDuration: 60,
+        scheduledEyeBreaksSinceStand: 2,
+        recentBreaks: [BreakRecord(
+            id: UUID(), kind: .stand, source: .scheduled,
+            startedAt: start.addingTimeInterval(-400), endedAt: start.addingTimeInterval(-398),
+            plannedDuration: 300, presentedDuration: 2, outcome: .skipped
+        )]
+    ))
+    #expect(engine.restDebt(now: start) == 298)
 
-    // At 12m, eye break is 8m away (<= 10m defer window): stay in working phase.
-    engine.tick(now: start.addingTimeInterval(12 * 60))
-    #expect(engine.snapshot.phase == .working)
+    let awayAt = start.addingTimeInterval(30)
+    engine.setPaused(true, reason: .idle, now: awayAt)
+    let backAt = awayAt.addingTimeInterval(35 * 60)
+    engine.setPaused(false, reason: .idle, now: backAt)
+    #expect(engine.snapshot.awayPeriods == [AwayPeriod(startedAt: awayAt, endedAt: backAt)])
+    #expect(engine.snapshot.scheduledEyeBreaksSinceStand == 0)
+    #expect(engine.restDebt(now: backAt) == 0)
+    #expect(engine.snapshot.deadline == backAt.addingTimeInterval(60))
 
-    // At 20m, eye break starts with water coalesced.
-    let breakAt = start.addingTimeInterval(20 * 60)
-    engine.tick(now: breakAt)
-    #expect(engine.snapshot.phase == .resting(.eye))
-    #expect(engine.activeBreakSession(now: breakAt)?.attachedHabits.map(\.id) == [BuiltInHabitID.water])
+    engine.tick(now: engine.snapshot.deadline.addingTimeInterval(1))
+    #expect(engine.snapshot.phase == .resting(.stand))
+    engine.skipBreak(now: engine.snapshot.phaseStartedAt.addingTimeInterval(2))
+    #expect(engine.restDebt(now: engine.snapshot.phaseStartedAt.addingTimeInterval(2)) == 298)
 }
 
 @MainActor
@@ -1085,7 +1122,7 @@ private func edgeStripIsUniform(_ bitmap: NSBitmapImageRep, leading: Bool) -> Bo
     let start = Date(timeIntervalSince1970: 430_000)
     let engine = ScheduleEngine(settings: settings, now: start)
 
-    // At 30m, eye break is 30m away (> 10m): standalone water overlay triggers.
+    // At 30m, eye break is 30m away (> 2m lead window): standalone water overlay triggers.
     let waterAt = start.addingTimeInterval(30 * 60)
     engine.tick(now: waterAt)
     #expect(engine.snapshot.phase == .habitResting(BuiltInHabitID.water))
@@ -1098,29 +1135,279 @@ private func edgeStripIsUniform(_ bitmap: NSBitmapImageRep, leading: Bool) -> Bo
 }
 
 @MainActor
-@Test func uncompletedAttachedWaterDefersAfterBreakEndsToPreventDoublePopup() {
+@Test func idleElapsedCountsTowardWorkResetThreshold() {
     var settings = AppSettings.default
     settings.workMinutes = 20
-    settings.eyeBreakSeconds = 20
-    settings.waterReminder.enabled = true
-    settings.waterReminder.intervalMinutes = 20
+    settings.eyeEnabled = false
     let start = Date(timeIntervalSince1970: 440_000)
     let engine = ScheduleEngine(settings: settings, now: start)
+    let awayAt = start.addingTimeInterval(10 * 60)
+    engine.setPaused(true, reason: .idle, now: awayAt, idleElapsed: 5 * 60)
+    let backAt = awayAt.addingTimeInterval(60)
+    engine.setPaused(false, reason: .idle, now: backAt)
+    #expect(engine.snapshot.phaseDuration == 20 * 60)
+    #expect(engine.snapshot.deadline == backAt.addingTimeInterval(20 * 60))
+}
 
-    let breakAt = start.addingTimeInterval(20 * 60)
+@MainActor
+@Test func screenLockDoesNotPauseRestCountdownAndSettlesAtDeadline() {
+    func restingEngine(start: Date) -> ScheduleEngine {
+        var settings = AppSettings.default
+        settings.workMinutes = 1
+        settings.eyeEnabled = false
+        settings.standBreakMinutes = 5
+        let engine = ScheduleEngine(settings: settings, now: start)
+        engine.tick(now: start.addingTimeInterval(61))
+        #expect(engine.snapshot.phase == .resting(.stand))
+        return engine
+    }
+
+    let firstStart = Date(timeIntervalSince1970: 445_000)
+    let first = restingEngine(start: firstStart)
+    let firstLock = first.snapshot.phaseStartedAt
+    first.setPaused(true, reason: .screenLocked, now: firstLock)
+    first.setPaused(false, reason: .screenLocked, now: firstLock.addingTimeInterval(60))
+    #expect(first.snapshot.phase == .resting(.stand))
+    #expect(first.viewState(now: firstLock.addingTimeInterval(60)).remaining == 4 * 60)
+
+    let secondStart = Date(timeIntervalSince1970: 446_000)
+    let skipped = BreakRecord(
+        id: UUID(), kind: .stand, source: .scheduled,
+        startedAt: secondStart.addingTimeInterval(-600),
+        endedAt: secondStart.addingTimeInterval(-598),
+        plannedDuration: 300, presentedDuration: 2, outcome: .skipped
+    )
+    let secondBreakStart = secondStart.addingTimeInterval(61)
+    let second = ScheduleEngine(settings: {
+        var value = AppSettings.default
+        value.workMinutes = 1
+        value.eyeEnabled = false
+        value.standBreakMinutes = 5
+        return value
+    }(), snapshot: ScheduleSnapshot(
+        phase: .resting(.stand),
+        phaseStartedAt: secondBreakStart,
+        deadline: secondBreakStart.addingTimeInterval(5 * 60),
+        phaseDuration: 5 * 60,
+        currentBreakID: UUID(),
+        currentBreakSource: .scheduled,
+        recentBreaks: [skipped]
+    ))
+    let secondLock = second.snapshot.phaseStartedAt.addingTimeInterval(10)
+    second.setPaused(true, reason: .screenLocked, now: secondLock)
+    let returnAt = secondLock.addingTimeInterval(6 * 60)
+    second.setPaused(false, reason: .screenLocked, now: returnAt)
+    #expect(second.snapshot.phase == .working)
+    #expect(second.snapshot.recentBreaks.last?.outcome == .completed)
+    #expect(second.restDebt(now: returnAt) == 0)
+    #expect(second.snapshot.deadline == returnAt.addingTimeInterval(60))
+}
+
+@MainActor
+@Test func standaloneHabitSpacingKeepsWaterIndependentFromRestBreaks() {
+    var settings = AppSettings.default
+    settings.workMinutes = 10
+    settings.eyeBreakSeconds = 1
+    settings.waterReminder.enabled = true
+    settings.waterReminder.intervalMinutes = 8
+    let start = Date(timeIntervalSince1970: 447_000)
+    let engine = ScheduleEngine(settings: settings, now: start)
+
+    let breakAt = start.addingTimeInterval(10 * 60)
+    engine.tick(now: start.addingTimeInterval(8 * 60))
+    #expect(engine.snapshot.phase == .working)
     engine.tick(now: breakAt)
     #expect(engine.snapshot.phase == .resting(.eye))
-    #expect(engine.activeBreakSession(now: breakAt)?.attachedHabits.map(\.id) == [BuiltInHabitID.water])
-
-    // Finish eye break without tapping water check-in.
-    let endAt = breakAt.addingTimeInterval(20)
-    engine.tick(now: endAt)
+    #expect(engine.activeBreakSession(now: breakAt) != nil)
+    let breakEnd = breakAt.addingTimeInterval(1)
+    engine.tick(now: breakEnd)
     #expect(engine.snapshot.phase == .working)
-
-    // Next second must not immediately slam a second standalone overlay.
-    engine.tick(now: endAt.addingTimeInterval(1))
+    #expect(engine.snapshot.habitStates[BuiltInHabitID.water]?.nextAt == breakEnd.addingTimeInterval(5 * 60))
+    engine.tick(now: breakEnd.addingTimeInterval(5 * 60 - 1))
     #expect(engine.snapshot.phase == .working)
-    #expect(engine.snapshot.habitStates[BuiltInHabitID.water]?.nextAt == endAt.addingTimeInterval(10 * 60))
+    engine.tick(now: breakEnd.addingTimeInterval(5 * 60))
+    #expect(engine.snapshot.phase == .habitResting(BuiltInHabitID.water))
+    #expect(engine.activeBreakSession(now: breakEnd.addingTimeInterval(5 * 60)) == nil)
+
+    var standSettings = AppSettings.default
+    standSettings.workMinutes = 10
+    standSettings.eyeEnabled = false
+    standSettings.standEnabled = true
+    standSettings.standAfterEyeBreaks = 1
+    standSettings.standBreakMinutes = 1
+    standSettings.waterReminder.enabled = true
+    standSettings.waterReminder.intervalMinutes = 8
+    let standStart = start.addingTimeInterval(2 * 60 * 60)
+    let standEngine = ScheduleEngine(settings: standSettings, now: standStart)
+    let standAt = standStart.addingTimeInterval(10 * 60)
+    standEngine.tick(now: standStart.addingTimeInterval(8 * 60))
+    #expect(standEngine.snapshot.phase == .working)
+    standEngine.tick(now: standAt)
+    #expect(standEngine.snapshot.phase == .resting(.stand))
+    let standEnd = standAt.addingTimeInterval(60)
+    standEngine.tick(now: standEnd)
+    #expect(standEngine.snapshot.habitStates[BuiltInHabitID.water]?.nextAt == standEnd.addingTimeInterval(5 * 60))
+    standEngine.tick(now: standEnd.addingTimeInterval(5 * 60))
+    #expect(standEngine.snapshot.phase == .habitResting(BuiltInHabitID.water))
+}
+
+@MainActor
+@Test func dueWaterWaitsForRestWhenBreakIsWithinTwoMinutes() {
+    var settings = AppSettings.default
+    settings.workMinutes = 10
+    settings.eyeBreakSeconds = 1
+    settings.waterReminder.enabled = true
+    settings.waterReminder.intervalMinutes = 9
+    let start = Date(timeIntervalSince1970: 448_000)
+    let engine = ScheduleEngine(settings: settings, now: start)
+
+    engine.tick(now: start.addingTimeInterval(9 * 60))
+    #expect(engine.snapshot.phase == .working)
+    let breakAt = start.addingTimeInterval(10 * 60)
+    engine.tick(now: breakAt)
+    #expect(engine.snapshot.phase == .resting(.eye))
+    let breakEnd = breakAt.addingTimeInterval(1)
+    engine.tick(now: breakEnd)
+    #expect(engine.snapshot.habitStates[BuiltInHabitID.water]?.nextAt == breakEnd.addingTimeInterval(5 * 60))
+    engine.tick(now: breakEnd.addingTimeInterval(5 * 60))
+    #expect(engine.snapshot.phase == .habitResting(BuiltInHabitID.water))
+}
+
+@MainActor
+@Test func unattendedHabitOverlayRestoresFocusWithTwoMinuteBuffer() {
+    var settings = AppSettings.default
+    settings.workMinutes = 13
+    settings.waterReminder.enabled = true
+    settings.waterReminder.intervalMinutes = 10
+    let start = Date(timeIntervalSince1970: 449_000)
+    let engine = ScheduleEngine(settings: settings, snapshot: ScheduleSnapshot(
+        phase: .habitResting(BuiltInHabitID.water),
+        phaseStartedAt: start,
+        deadline: start.addingTimeInterval(HabitSpacingPolicy.unattendedTimeout),
+        phaseDuration: HabitSpacingPolicy.unattendedTimeout,
+        currentBreakID: UUID(),
+        currentBreakSource: .scheduled,
+        habitStates: [BuiltInHabitID.water: HabitReminderRuntimeState(nextAt: start)],
+        suspendedWorkRemaining: 90,
+        suspendedWorkDuration: 13 * 60
+    ))
+    #expect(engine.snapshot.phase == .habitResting(BuiltInHabitID.water))
+
+    let closedAt = start.addingTimeInterval(HabitSpacingPolicy.unattendedTimeout)
+    engine.tick(now: closedAt)
+    #expect(engine.snapshot.phase == .working)
+    #expect(engine.snapshot.deadline == closedAt.addingTimeInterval(HabitSpacingPolicy.postHabitWorkBuffer))
+    #expect(engine.todayHabitTotal(for: BuiltInHabitID.water, now: closedAt) == 0)
+}
+
+@MainActor
+@Test func lockingDuringHabitOverlayClosesWithoutLoggingAndDefersFiveMinutes() {
+    var settings = AppSettings.default
+    settings.eyeEnabled = false
+    settings.standEnabled = false
+    settings.waterReminder.enabled = true
+    settings.waterReminder.intervalMinutes = 1
+    let start = Date(timeIntervalSince1970: 449_500)
+    let engine = ScheduleEngine(settings: settings, now: start)
+    let dueAt = start.addingTimeInterval(60)
+    engine.tick(now: dueAt)
+    #expect(engine.snapshot.phase == .habitResting(BuiltInHabitID.water))
+
+    engine.setPaused(true, reason: .screenLocked, now: dueAt.addingTimeInterval(10))
+    #expect(engine.snapshot.phase == .working)
+    #expect(engine.todayHabitTotal(for: BuiltInHabitID.water, now: dueAt.addingTimeInterval(10)) == 0)
+    #expect(engine.snapshot.habitStates[BuiltInHabitID.water]?.nextAt == dueAt.addingTimeInterval(10 + 5 * 60))
+    engine.setPaused(false, reason: .screenLocked, now: dueAt.addingTimeInterval(20))
+    #expect(engine.snapshot.phase == .working)
+}
+
+@MainActor
+@Test func preBreakNoticeAndQuickActionsFollowPhaseBoundaries() {
+    var settings = AppSettings.default
+    settings.workMinutes = 1
+    settings.eyeBreakSeconds = 20
+    let start = Date(timeIntervalSince1970: 450_000)
+    let debtRecord = BreakRecord(
+        id: UUID(), kind: .stand, source: .scheduled,
+        startedAt: start.addingTimeInterval(-400), endedAt: start.addingTimeInterval(-398),
+        plannedDuration: 300, presentedDuration: 2, outcome: .skipped
+    )
+    let engine = ScheduleEngine(settings: settings, snapshot: ScheduleSnapshot(
+        phase: .working, phaseStartedAt: start, deadline: start.addingTimeInterval(60),
+        phaseDuration: 60, recentBreaks: [debtRecord]
+    ))
+
+    let notice = engine.activePreBreakNotice(now: start.addingTimeInterval(45))
+    #expect(notice?.kind == .eye)
+    #expect(notice?.remaining == 15)
+    #expect(notice?.restDebt == 298)
+    #expect(notice?.extendedBy == 20)
+    #expect(notice?.breakDuration == 40)
+    #expect(engine.activePreBreakNotice(now: start.addingTimeInterval(44)) == nil)
+    var hiddenNoticeSettings = settings
+    hiddenNoticeSettings.showPreBreakNotice = false
+    let hiddenNoticeEngine = ScheduleEngine(settings: hiddenNoticeSettings, snapshot: engine.snapshot)
+    #expect(hiddenNoticeEngine.activePreBreakNotice(now: start.addingTimeInterval(45)) == nil)
+    engine.setPaused(true, reason: .manual, now: start.addingTimeInterval(45))
+    #expect(engine.activePreBreakNotice(now: start.addingTimeInterval(45)) == nil)
+    engine.setPaused(false, reason: .manual, now: start.addingTimeInterval(45))
+
+    engine.snoozeUpcomingBreak(minutes: 5, now: start.addingTimeInterval(45))
+    #expect(engine.snapshot.phase == .snoozed(.eye))
+    #expect(engine.snapshot.deadline == start.addingTimeInterval(345))
+
+    let early = ScheduleEngine(settings: settings, now: start)
+    early.snoozeUpcomingBreak(minutes: 5, now: start.addingTimeInterval(30))
+    #expect(early.snapshot.phase == .working)
+    #expect(early.snapshot.deadline == start.addingTimeInterval(60 + 5 * 60))
+
+    let skipped = ScheduleEngine(settings: settings, now: start)
+    skipped.skipUpcomingBreak(now: start.addingTimeInterval(30))
+    #expect(skipped.snapshot.phase == .working)
+    #expect(skipped.snapshot.phaseStartedAt == start.addingTimeInterval(30))
+    #expect(skipped.snapshot.deadline == start.addingTimeInterval(30 + 60))
+    #expect(skipped.restDebt(now: start.addingTimeInterval(30)) == 20)
+    #expect(skipped.snapshot.scheduledEyeBreaksSinceStand == 1)
+
+    let paused = ScheduleEngine(settings: settings, now: start)
+    paused.pauseFor(minutes: 60, now: start.addingTimeInterval(5))
+    #expect(paused.snapshot.manualPauseUntil == start.addingTimeInterval(5 + 60 * 60))
+    paused.tick(now: start.addingTimeInterval(5 + 60 * 60))
+    #expect(paused.snapshot.manualPauseUntil == nil)
+    #expect(!paused.snapshot.pauseReasons.contains(.manual))
+}
+
+@MainActor
+@Test func reminderContentRotatesInConfiguredCardOrder() throws {
+    let start = Date(timeIntervalSince1970: 451_000)
+    var eyeSettings = AppSettings.default
+    eyeSettings.workMinutes = 1
+    eyeSettings.eyeBreakSeconds = 1
+    eyeSettings.standEnabled = false
+    eyeSettings.eyeContents = (0..<3).map { BreakContent(text: "eye-\($0)") }
+    let eyeEngine = ScheduleEngine(settings: eyeSettings, now: start)
+    var eyeOrder: [String] = []
+    for _ in 0..<4 {
+        eyeEngine.tick(now: eyeEngine.snapshot.deadline.addingTimeInterval(1))
+        eyeOrder.append(try #require(eyeEngine.activeBreakSession()?.content.text))
+        eyeEngine.skipBreak(now: eyeEngine.snapshot.phaseStartedAt)
+    }
+    #expect(eyeOrder == ["eye-0", "eye-1", "eye-2", "eye-0"])
+
+    var waterSettings = AppSettings.default
+    waterSettings.eyeEnabled = false
+    waterSettings.standEnabled = false
+    waterSettings.waterReminder.intervalMinutes = 1
+    waterSettings.waterReminder.contents = (0..<3).map { BreakContent(text: "water-\($0)") }
+    let waterEngine = ScheduleEngine(settings: waterSettings, now: start)
+    var waterOrder: [String] = []
+    for _ in 0..<4 {
+        let dueAt = waterEngine.snapshot.habitStates[BuiltInHabitID.water]!.nextAt
+        waterEngine.tick(now: dueAt)
+        waterOrder.append(try #require(waterEngine.activeHabitSession(now: dueAt)?.content.text))
+        waterEngine.recordHabitCompletion(BuiltInHabitID.water, amount: 1, now: dueAt)
+    }
+    #expect(waterOrder == ["water-0", "water-1", "water-2", "water-0"])
 }
 
 @MainActor
@@ -1203,8 +1490,10 @@ private func edgeStripIsUniform(_ bitmap: NSBitmapImageRep, leading: Bool) -> Bo
     let encodedSettings = try JSONEncoder().encode(AppSettings.default)
     var settingsObj = try #require(JSONSerialization.jsonObject(with: encodedSettings) as? [String: Any])
     settingsObj.removeValue(forKey: "habitRemindersValue")
+    settingsObj.removeValue(forKey: "showPreBreakNoticeValue")
     let legacySettingsData = try JSONSerialization.data(withJSONObject: settingsObj)
     let decodedSettings = try JSONDecoder().decode(AppSettings.self, from: legacySettingsData)
+    #expect(decodedSettings.showPreBreakNotice)
     #expect(decodedSettings.waterReminder.enabled)
     #expect(decodedSettings.waterReminder.intervalMinutes == 45)
     #expect(decodedSettings.waterReminder.dailyGoal == 2000)
@@ -1215,7 +1504,7 @@ private func edgeStripIsUniform(_ bitmap: NSBitmapImageRep, leading: Bool) -> Bo
     var snapObj = try #require(JSONSerialization.jsonObject(with: encodedSnap) as? [String: Any])
     snapObj.removeValue(forKey: "habitStates")
     snapObj.removeValue(forKey: "habitRecords")
-    snapObj.removeValue(forKey: "attachedHabitIDs")
+    snapObj["attachedHabitIDs"] = [BuiltInHabitID.water]
     snapObj.removeValue(forKey: "completedAttachedHabitIDs")
     let legacySnapData = try JSONSerialization.data(withJSONObject: snapObj)
     let decodedSnap = try JSONDecoder().decode(ScheduleSnapshot.self, from: legacySnapData)
@@ -1224,7 +1513,7 @@ private func edgeStripIsUniform(_ bitmap: NSBitmapImageRep, leading: Bool) -> Bo
 }
 
 @MainActor
-@Test func waterAndMergedOverlaysRenderCleanly() throws {
+@Test func independentWaterRestAndPreBreakNoticeRenderInBothColorSchemes() throws {
     let outputDirectory = ProcessInfo.processInfo.environment[
         "RESTPILOT_VISUAL_OUTPUT_DIR"
     ]
@@ -1235,38 +1524,321 @@ private func edgeStripIsUniform(_ bitmap: NSBitmapImageRep, leading: Bool) -> Bo
         )
     }
 
-    let settings = AppSettings.default
+    var settings = AppSettings.default
     let size = CGSize(width: 1_728, height: 1_117)
-
     let waterPresets = HabitReminderConfig.defaultWaterPresets
-    let waterView = ZStack {
-        OverlayBackground(settings: settings, backgroundPath: nil, tone: .aqua)
+    settings.showCountdown = true
+    let waterActions = OverlayCupActionConfig(
+        prompt: "点常用水杯或直接在右侧输入毫升记账，按回车记默认水杯",
+        presets: waterPresets,
+        defaultPresetID: waterPresets[1].id,
+        unit: "ml",
+        onCommitAmount: { _ in }
+    )
+    func renderWater(colorScheme: ColorScheme, name: String) throws -> NSImage {
+        let view = ZStack {
+            OverlayBackground(settings: settings, backgroundPath: nil, tone: .aqua)
+            BreakPresentation(
+                eyebrow: "喝水提醒", eyebrowIcon: "drop.fill", tone: .aqua,
+                time: nil, content: BreakContent(text: "喝几口温水，给身体补补水"),
+                settings: settings, hasBackgroundImage: false,
+                reminderMessage: "今日已喝 750 / 2000 ml",
+                goalProgress: (current: 750, goal: 2000), cupActions: waterActions,
+                snoozeTitle: "延后 10 分钟", snoozeAction: {},
+                secondaryTitle: "跳过", secondaryAction: {}
+            )
+        }
+        .environment(\.colorScheme, colorScheme)
+        .frame(width: size.width, height: size.height)
+        let image = try renderAppKitSnapshot(view, size: size)
+        #expect(image.size == size)
+        if let outputDirectory {
+            try writePNG(image, to: URL(fileURLWithPath: outputDirectory).appendingPathComponent(name))
+        }
+        return image
+    }
+
+    _ = try renderWater(colorScheme: .light, name: "water-overlay-light.png")
+    _ = try renderWater(colorScheme: .dark, name: "water-overlay-dark.png")
+
+    settings.overlayStyle = .softGradient
+    let eyeView = ZStack {
+        OverlayBackground(settings: settings, backgroundPath: nil, tone: .warm)
+        BreakPresentation(
+            eyebrow: "眼睛休息", eyebrowIcon: "eye", tone: .warm,
+            time: "00:20", content: BreakContent(text: "看看远处，让眼睛放松一下"),
+            settings: settings, hasBackgroundImage: false, reminderMessage: nil,
+            snoozeTitle: "延后 5 分钟", snoozeAction: {},
+            secondaryTitle: "跳过", secondaryAction: {}
+        )
+    }
+    .environment(\.colorScheme, .dark)
+    .frame(width: size.width, height: size.height)
+    let eyeImage = try renderAppKitSnapshot(eyeView, size: size)
+    #expect(eyeImage.size == size)
+
+    let notice = PreBreakNotice(
+        kind: .eye, remaining: 15, breakDuration: 40, extendedBy: 20, restDebt: 298
+    )
+    let noticeSize = CGSize(width: 412, height: 58)
+    let noticeView = BreakNoticeContentView(notice: notice, onSnooze: {}, onSkip: {})
+        .frame(width: noticeSize.width, height: noticeSize.height)
+    let noticeImage = try renderAppKitSnapshot(noticeView, size: noticeSize)
+    #expect(noticeImage.size == noticeSize)
+
+    if let outputDirectory {
+        try writePNG(eyeImage, to: URL(fileURLWithPath: outputDirectory).appendingPathComponent("eye-overlay-dark.png"))
+        try writePNG(noticeImage, to: URL(fileURLWithPath: outputDirectory).appendingPathComponent("pre-break-notice.png"))
+    }
+}
+
+@MainActor
+private final class RecordingDelegate: ScheduleEngineDelegate {
+    var endedOutcomes: [BreakOutcome] = []
+    func scheduleEngineDidTick(_ engine: ScheduleEngine) {}
+    func scheduleEngineDidChangeState(_ engine: ScheduleEngine) {}
+    func scheduleEngine(_ engine: ScheduleEngine, didEnterBreak kind: BreakKind) {}
+    func scheduleEngine(_ engine: ScheduleEngine, didEnterHabit habitID: String) {}
+    func scheduleEngine(_ engine: ScheduleEngine, didEndBreak outcome: BreakOutcome) {
+        endedOutcomes.append(outcome)
+    }
+}
+
+@MainActor
+@Test func screenLockDuringRestStaysPausedWhenTickPassesDeadlineAndSettlesOnUnlock() {
+    var settings = AppSettings.default
+    settings.workMinutes = 20
+    settings.eyeBreakSeconds = 20
+    settings.standAfterEyeBreaks = 2
+    settings.standBreakMinutes = 5
+    let start = Date(timeIntervalSince1970: 600_000)
+    let skipped = BreakRecord(
+        id: UUID(), kind: .stand, source: .scheduled,
+        startedAt: start.addingTimeInterval(-600), endedAt: start.addingTimeInterval(-598),
+        plannedDuration: 300, presentedDuration: 2, outcome: .skipped
+    )
+    let engine = ScheduleEngine(settings: settings, snapshot: ScheduleSnapshot(
+        phase: .resting(.stand),
+        phaseStartedAt: start,
+        deadline: start.addingTimeInterval(5 * 60),
+        phaseDuration: 5 * 60,
+        scheduledEyeBreaksSinceStand: 1,
+        currentBreakID: UUID(),
+        currentBreakSource: .scheduled,
+        recentBreaks: [skipped]
+    ))
+    let delegate = RecordingDelegate()
+    engine.delegate = delegate
+
+    let lockAt = start.addingTimeInterval(10)
+    engine.setPaused(true, reason: .screenLocked, now: lockAt)
+
+    // Machine stays awake behind lock screen and ticks past break deadline.
+    engine.tick(now: start.addingTimeInterval(5 * 60 + 5))
+    #expect(engine.snapshot.phase == .working)
+    #expect(engine.snapshot.pauseReasons.contains(.screenLocked))
+    #expect(engine.snapshot.recentBreaks.last?.outcome == .completed)
+    #expect(delegate.endedOutcomes == [.cancelled])
+
+    // Still locked 30 minutes later: must NOT trigger another break behind lock screen.
+    engine.tick(now: lockAt.addingTimeInterval(35 * 60))
+    #expect(engine.snapshot.phase == .working)
+    #expect(engine.snapshot.pauseReasons.contains(.screenLocked))
+
+    // Unlock after 60 min away: clears earlier debt, resets cadence & fresh work cycle.
+    let unlockAt = lockAt.addingTimeInterval(60 * 60)
+    engine.setPaused(false, reason: .screenLocked, now: unlockAt)
+    #expect(engine.snapshot.pauseReasons.isEmpty)
+    #expect(engine.snapshot.awayPeriods == [AwayPeriod(startedAt: lockAt, endedAt: unlockAt)])
+    #expect(engine.snapshot.scheduledEyeBreaksSinceStand == 0)
+    #expect(engine.restDebt(now: unlockAt) == 0)
+    #expect(engine.snapshot.deadline == unlockAt.addingTimeInterval(20 * 60))
+}
+
+@MainActor
+@Test func lockPlusSleepDuringRestWaitsUntilBothClear() {
+    var settings = AppSettings.default
+    settings.workMinutes = 20
+    settings.standBreakMinutes = 5
+    let start = Date(timeIntervalSince1970: 610_000)
+    let engine = ScheduleEngine(settings: settings, snapshot: ScheduleSnapshot(
+        phase: .resting(.stand),
+        phaseStartedAt: start,
+        deadline: start.addingTimeInterval(5 * 60),
+        phaseDuration: 5 * 60,
+        currentBreakID: UUID(),
+        currentBreakSource: .scheduled
+    ))
+
+    let lockAt = start.addingTimeInterval(15)
+    engine.setPaused(true, reason: .screenLocked, now: lockAt)
+    engine.setPaused(true, reason: .systemSleeping, now: lockAt.addingTimeInterval(10))
+
+    // Wake happens before unlock: break settles into paused work, still locked.
+    let wakeAt = start.addingTimeInterval(12 * 60)
+    engine.setPaused(false, reason: .systemSleeping, now: wakeAt)
+    #expect(engine.snapshot.phase == .working)
+    #expect(engine.snapshot.pauseReasons == [.screenLocked])
+
+    let unlockAt = wakeAt.addingTimeInterval(30)
+    engine.setPaused(false, reason: .screenLocked, now: unlockAt)
+    #expect(engine.snapshot.pauseReasons.isEmpty)
+    #expect(engine.snapshot.deadline == unlockAt.addingTimeInterval(20 * 60))
+}
+
+@MainActor
+@Test func snoozingDuringPreBreakNoticeAdvancesCadenceOnce() {
+    var settings = AppSettings.default
+    settings.workMinutes = 1
+    settings.eyeBreakSeconds = 5
+    settings.standAfterEyeBreaks = 1
+    settings.standBreakMinutes = 1
+    let start = Date(timeIntervalSince1970: 620_000)
+    let engine = ScheduleEngine(settings: settings, snapshot: ScheduleSnapshot(
+        phase: .working,
+        phaseStartedAt: start,
+        deadline: start.addingTimeInterval(60),
+        phaseDuration: 60,
+        scheduledEyeBreaksSinceStand: 1,
+        plannedBreakKind: .stand
+    ))
+
+    // Snooze stand during the final 15s notice window.
+    let snooze1 = start.addingTimeInterval(50)
+    engine.snoozeUpcomingBreak(minutes: 5, now: snooze1)
+    #expect(engine.snapshot.phase == .snoozed(.stand))
+    #expect(engine.snapshot.scheduledEyeBreaksSinceStand == 0)
+
+    // Repeated snooze in notice window keeps the same stand slot.
+    let snooze2 = engine.snapshot.deadline.addingTimeInterval(-10)
+    engine.snoozeUpcomingBreak(minutes: 5, now: snooze2)
+    #expect(engine.snapshot.phase == .snoozed(.stand))
+    #expect(engine.snapshot.scheduledEyeBreaksSinceStand == 0)
+
+    // Complete snoozed stand break: next scheduled break must be eye, not stand again.
+    engine.tick(now: engine.snapshot.deadline.addingTimeInterval(1))
+    #expect(engine.snapshot.phase == .resting(.stand))
+    engine.tick(now: engine.snapshot.deadline.addingTimeInterval(1))
+    #expect(engine.snapshot.phase == .working)
+    #expect(engine.nextScheduledBreakKind() == .eye)
+}
+
+@MainActor
+@Test func shortWorkCyclesDoNotStarveWaterReminders() {
+    for workMinutes in [1, 5, 7] {
+        var settings = AppSettings.default
+        settings.workMinutes = workMinutes
+        settings.eyeBreakSeconds = 10
+        settings.standEnabled = false
+        settings.waterReminder.enabled = true
+        settings.waterReminder.intervalMinutes = 10
+        let start = Date(timeIntervalSince1970: 630_000)
+        let engine = ScheduleEngine(settings: settings, now: start)
+
+        var waterTriggered = false
+        for second in 1...(25 * 60) {
+            let now = start.addingTimeInterval(TimeInterval(second))
+            engine.tick(now: now)
+            if case .habitResting(BuiltInHabitID.water) = engine.snapshot.phase {
+                waterTriggered = true
+                break
+            }
+        }
+        #expect(waterTriggered, "Water reminder starved at workMinutes=\(workMinutes)")
+    }
+}
+
+@MainActor
+@Test func habitOverlaySessionIDPreventsDoubleLogging() throws {
+    var settings = AppSettings.default
+    settings.eyeEnabled = false
+    settings.standEnabled = false
+    settings.waterReminder.enabled = true
+    settings.waterReminder.intervalMinutes = 10
+    let start = Date(timeIntervalSince1970: 640_000)
+    let engine = ScheduleEngine(settings: settings, now: start)
+
+    let dueAt = start.addingTimeInterval(10 * 60)
+    engine.tick(now: dueAt)
+    let session = try #require(engine.activeHabitSession(now: dueAt))
+
+    engine.recordHabitCompletion(BuiltInHabitID.water, amount: 250, sessionID: session.id, now: dueAt.addingTimeInterval(2))
+    engine.recordHabitCompletion(BuiltInHabitID.water, amount: 250, sessionID: session.id, now: dueAt.addingTimeInterval(2.1))
+
+    #expect(engine.todayHabitTotal(for: BuiltInHabitID.water, now: dueAt.addingTimeInterval(3)) == 250)
+    #expect(engine.snapshot.habitRecords.count == 1)
+}
+
+@MainActor
+@Test func timedManualPauseResumesAtScheduledTimestampAfterDowntime() {
+    var settings = AppSettings.default
+    settings.workMinutes = 20
+    settings.waterReminder.enabled = true
+    settings.waterReminder.intervalMinutes = 45
+    let start = Date(timeIntervalSince1970: 650_000)
+    let engine = ScheduleEngine(settings: settings, now: start)
+    let originalWorkDeadline = engine.snapshot.deadline
+    let originalWaterNext = engine.snapshot.habitStates[BuiltInHabitID.water]!.nextAt
+
+    // Pause for 60 minutes at t+5m (until t+65m), then relaunch & tick at t+185m.
+    let pauseAt = start.addingTimeInterval(5 * 60)
+    engine.pauseFor(minutes: 60, now: pauseAt)
+    let relaunchAt = start.addingTimeInterval(185 * 60)
+    engine.tick(now: relaunchAt)
+
+    // Only the scheduled 60-minute pause was added, not the extra 120 minutes of downtime.
+    #expect(engine.snapshot.manualPauseUntil == nil)
+    #expect(engine.snapshot.phase == .resting(.eye))
+    #expect(originalWorkDeadline.addingTimeInterval(60 * 60) < relaunchAt)
+    #expect(engine.snapshot.habitStates[BuiltInHabitID.water]!.nextAt == originalWaterNext.addingTimeInterval(60 * 60))
+}
+
+@MainActor
+@Test func manualPausePlusLongAwayStillResetsStandCadence() {
+    var settings = AppSettings.default
+    settings.workMinutes = 20
+    let start = Date(timeIntervalSince1970: 660_000)
+    let engine = ScheduleEngine(settings: settings, snapshot: ScheduleSnapshot(
+        phase: .working,
+        phaseStartedAt: start,
+        deadline: start.addingTimeInterval(20 * 60),
+        phaseDuration: 20 * 60,
+        scheduledEyeBreaksSinceStand: 2
+    ))
+
+    engine.setPaused(true, reason: .manual, now: start.addingTimeInterval(60))
+    engine.setPaused(true, reason: .screenLocked, now: start.addingTimeInterval(120))
+    engine.setPaused(false, reason: .screenLocked, now: start.addingTimeInterval(35 * 60))
+
+    #expect(engine.snapshot.pauseReasons == [.manual])
+    #expect(engine.snapshot.scheduledEyeBreaksSinceStand == 0)
+    #expect(engine.snapshot.awayPeriods.count == 1)
+}
+
+@MainActor
+@Test func manyWaterCupsStayWithinNarrowDisplayBounds() throws {
+    let presets = (1...16).map { index in
+        HabitMeasurePreset(name: "水杯 \(index)", amount: 100 + index * 25)
+    }
+    let size = CGSize(width: 1_024, height: 768)
+    let view = ZStack {
+        Color.white
         BreakPresentation(
             eyebrow: "喝水提醒",
             eyebrowIcon: "drop.fill",
             tone: .aqua,
-            time: "00:15",
-            progress: 0.75,
+            time: nil,
             content: BreakContent(text: "喝几口温水，给身体补补水"),
-            settings: settings,
+            settings: .default,
             hasBackgroundImage: false,
             reminderMessage: "今日已喝 750 / 2000 ml",
             goalProgress: (current: 750, goal: 2000),
-            cupSelector: OverlayCupSelectorConfig(
-                prompt: "选一下这次用的水杯",
-                presets: waterPresets,
+            cupActions: OverlayCupActionConfig(
+                prompt: "点常用水杯或直接在右侧输入毫升记账，按回车记默认水杯",
+                presets: presets,
+                defaultPresetID: presets[1].id,
                 unit: "ml",
-                selectedPresetID: waterPresets[1].id,
-                completedSummary: nil,
-                onSelect: { _ in }
-            ),
-            primaryAction: OverlayPrimaryAction(
-                title: "喝好了 · +250 ml",
-                icon: "drop.fill",
-                tint: RestPilotTheme.overlayWaterAccent,
-                keycap: "return",
-                isDisabled: false,
-                action: {}
+                onCommitAmount: { _ in }
             ),
             snoozeTitle: "延后 10 分钟",
             snoozeAction: {},
@@ -1274,51 +1846,14 @@ private func edgeStripIsUniform(_ bitmap: NSBitmapImageRep, leading: Bool) -> Bo
             secondaryAction: {}
         )
     }
+    .environment(\.colorScheme, .light)
     .frame(width: size.width, height: size.height)
 
-    let waterRenderer = ImageRenderer(content: waterView)
-    waterRenderer.proposedSize = ProposedViewSize(size)
-    let waterImage = try #require(waterRenderer.nsImage)
-    #expect(waterImage.size == size)
-
-    let mergedView = ZStack {
-        OverlayBackground(settings: settings, backgroundPath: nil, tone: .warm)
-        BreakPresentation(
-            eyebrow: "站立休息",
-            eyebrowIcon: "figure.walk",
-            secondaryChip: (title: "喝水提醒", icon: "drop.fill", accent: RestPilotTheme.overlayWaterAccent),
-            tone: .warm,
-            time: "04:42",
-            progress: 0.94,
-            content: BreakContent(text: "站起来走一走"),
-            settings: settings,
-            hasBackgroundImage: false,
-            reminderMessage: nil,
-            cupSelector: OverlayCupSelectorConfig(
-                prompt: "顺手记一下这次喝了多少（今日 750 / 2000 ml）",
-                presets: waterPresets,
-                unit: "ml",
-                selectedPresetID: nil,
-                completedSummary: nil,
-                onSelect: { _ in }
-            ),
-            snoozeTitle: "延后 5 分钟",
-            snoozeAction: {},
-            secondaryTitle: "跳过",
-            secondaryAction: {}
-        )
-    }
-    .frame(width: size.width, height: size.height)
-
-    let mergedRenderer = ImageRenderer(content: mergedView)
-    mergedRenderer.proposedSize = ProposedViewSize(size)
-    let mergedImage = try #require(mergedRenderer.nsImage)
-    #expect(mergedImage.size == size)
-
-    if let outputDirectory {
-        try writePNG(waterImage, to: URL(fileURLWithPath: outputDirectory).appendingPathComponent("water-overlay.png"))
-        try writePNG(mergedImage, to: URL(fileURLWithPath: outputDirectory).appendingPathComponent("merged-break-water-overlay.png"))
-    }
+    let image = try renderAppKitSnapshot(view, size: size)
+    let bitmap = try #require(image.representations.first as? NSBitmapImageRep)
+    #expect(image.size == size)
+    #expect(edgeStripIsUniform(bitmap, leading: true))
+    #expect(edgeStripIsUniform(bitmap, leading: false))
 }
 
 private func writePNG(_ image: NSImage, to output: URL) throws {

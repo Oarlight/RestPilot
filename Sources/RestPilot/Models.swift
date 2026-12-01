@@ -19,9 +19,8 @@ struct HabitMeasurePreset: Codable, Equatable, Identifiable, Hashable, Sendable 
     var amount: Int
 }
 
-/// Configurable interval-based habit reminder (e.g. hydration). Designed as a
-/// general second track alongside the eye/stand rest cadence so future habits
-/// reuse scheduling, coalescing, full-screen overlays and daily goal tracking.
+/// Configurable interval-based habit reminder (e.g. hydration). Runs on an
+/// independent full-screen action track spaced away from eye/stand breaks.
 struct HabitReminderConfig: Codable, Equatable, Identifiable, Sendable {
     var id: String
     var title: String
@@ -30,14 +29,15 @@ struct HabitReminderConfig: Codable, Equatable, Identifiable, Sendable {
     var icon: String
     var enabled: Bool
     var intervalMinutes: Int
-    var overlayDurationSeconds: Int
+    /// Legacy setting retained for backward-compatible decoding. Action-based
+    /// water overlays no longer auto-log on a short countdown.
+    var overlayDurationSeconds: Int = 15
     var dailyGoal: Int
     var presets: [HabitMeasurePreset]
     var defaultPresetID: UUID?
     var contents: [BreakContent]
 
     var interval: TimeInterval { TimeInterval(max(1, intervalMinutes) * 60) }
-    var overlayDuration: TimeInterval { TimeInterval(max(5, overlayDurationSeconds)) }
 
     var resolvedPresets: [HabitMeasurePreset] {
         let valid = presets.filter { $0.amount > 0 }
@@ -138,17 +138,36 @@ struct HabitOverlaySession: Equatable, Identifiable, Sendable {
     var allowsSnooze: Bool { source != .manual }
 }
 
-/// Rules governing how independent habit clocks coalesce into nearby eye/stand
-/// breaks so full-screen overlays do not fire back-to-back.
-enum HabitCoalescePolicy {
-    /// If a habit is due within this window when an eye/stand break starts,
-    /// attach the habit check-in to that break overlay.
-    static let leadWindow: TimeInterval = 5 * 60
-    /// If a habit becomes due while an eye/stand break is this close, hold off
-    /// and ride along with that break instead of interrupting work early.
-    static let deferWindow: TimeInterval = 10 * 60
+/// Spacing rules keeping standalone hydration overlays separate from eye/stand
+/// breaks so water always gets its own full-screen reminder without firing
+/// back-to-back against a rest break.
+enum HabitSpacingPolicy {
+    /// Minimum quiet gap after an eye/stand break ends before water pops up.
+    static let minGapAfterRest: TimeInterval = 5 * 60
+    /// If an eye/stand break is due within this window, let the break run first
+    /// and schedule the standalone water overlay after it finishes.
+    static let minLeadBeforeRest: TimeInterval = 2 * 60
+    /// Minimum remaining focus time guaranteed after closing a standalone water
+    /// overlay so an eye/stand break does not fire immediately afterwards.
+    static let postHabitWorkBuffer: TimeInterval = 2 * 60
     /// Default snooze length for habit reminders.
     static let snoozeMinutes = 10
+    /// Quiet defer applied when the screen locks during a water overlay.
+    static let lockDeferMinutes = 5
+    /// Auto-dismiss an unattended water overlay without logging intake.
+    static let unattendedTimeout: TimeInterval = 60
+}
+
+enum PreBreakNoticePolicy {
+    static let leadSeconds: TimeInterval = 15
+}
+
+struct PreBreakNotice: Equatable, Sendable {
+    var kind: BreakKind
+    var remaining: TimeInterval
+    var breakDuration: TimeInterval
+    var extendedBy: TimeInterval
+    var restDebt: TimeInterval
 }
 
 /// Identifies a reminder target across content management and overlay previews.
@@ -208,20 +227,12 @@ struct BreakSession: Equatable, Identifiable, Sendable {
     /// How much longer this break is than the configured duration because of
     /// outstanding rest debt.
     var extendedBy: TimeInterval
-    /// Habit reminders coalesced into this full-screen break.
-    var attachedHabits: [HabitReminderConfig] = []
 
     var allowsSnooze: Bool { source != .manual }
-
-    /// Automatic breaks with a large debt delay the skip button and drop its
-    /// Escape shortcut so dismissing takes a deliberate decision.
-    var delaysSkip: Bool {
-        source != .manual && restDebt >= RestDebtPolicy.frictionThreshold
-    }
 }
 
 /// A span during which the user was away from the Mac (idle, screen locked
-/// or asleep) long enough to count as rest.
+/// or asleep) long enough to clear earlier rest debt for the day.
 struct AwayPeriod: Codable, Equatable, Sendable {
     var startedAt: Date
     var endedAt: Date
@@ -229,19 +240,19 @@ struct AwayPeriod: Codable, Equatable, Sendable {
     var duration: TimeInterval { max(0, endedAt.timeIntervalSince(startedAt)) }
 }
 
-/// Rules for how skipped rest accumulates into debt and how that debt shapes
-/// the next break. Debt is measured in seconds of rest owed for the current day.
+/// Rules for away resets and how skipped rest accumulates into debt and extends
+/// future automatic breaks. Debt is measured in seconds of rest owed today.
 enum RestDebtPolicy {
-    /// Time away from the Mac that counts as having rested.
-    static let awayCreditThreshold: TimeInterval = 15 * 60
-    /// Debt at or above this makes skipping an automatic break harder.
-    static let frictionThreshold: TimeInterval = 5 * 60
-    /// How long the skip button stays hidden once friction applies.
-    static let skipDelay: TimeInterval = 10
+    /// Away duration (lock, sleep or idle) that counts as natural rest and
+    /// resets the current focus countdown on return without clearing debt.
+    static let workResetThreshold: TimeInterval = 5 * 60
+    /// Extended away duration (e.g. lunch or nap) that clears earlier debt
+    /// accumulated before leaving.
+    static let debtClearThreshold: TimeInterval = 30 * 60
 
     /// Extra time added to an automatic break. Capped on purpose: longer breaks
-    /// are skipped more often, so debt nudges the length instead of demanding
-    /// the whole amount back at once.
+    /// are skipped more often, so debt gently nudges length when the user is
+    /// not busy instead of demanding the whole amount back at once.
     static func extraDuration(for kind: BreakKind, debt: TimeInterval) -> TimeInterval {
         switch kind {
         case .eye:
@@ -289,15 +300,15 @@ struct BreakContent: Codable, Identifiable, Hashable, Sendable {
 }
 
 enum OverlayStyle: String, Codable, CaseIterable, Identifiable, Sendable {
-    case softGradient
     case frosted
+    case softGradient
     case dimmed
 
     var id: String { rawValue }
     var displayName: String {
         switch self {
-        case .softGradient: return "柔和渐变"
-        case .frosted: return "玻璃模糊"
+        case .frosted: return "桌面毛玻璃"
+        case .softGradient: return "柔和纯色"
         case .dimmed: return "深色专注"
         }
     }
@@ -319,7 +330,7 @@ enum BackgroundMode: String, Codable, CaseIterable, Identifiable, Sendable {
     var id: String { rawValue }
     var displayName: String {
         switch self {
-        case .none: return "柔和浅色"
+        case .none: return "柔和背景"
         case .fixed: return "固定一张"
         case .random: return "每次随机"
         }
@@ -376,18 +387,21 @@ struct AppSettings: Codable, Equatable, Sendable {
 
     var showSkipButton = true
     var showOnAllDisplays = true
-    var overlayOpacity = 0.90
-    var overlayStyle: OverlayStyle = .softGradient
+    var overlayOpacity = 0.72
+    var overlayStyle: OverlayStyle = .frosted
     // Kept for decoding settings saved by older builds. The full-screen overlay
     // now always uses the integrated layout.
     var overlayLayout: OverlayLayout = .minimal
     var showCountdown = true
     var textScale = 1.0
     var imageScale = 1.0
-    var contentOrderRandom = true
+    // Kept for backward-compatible decoding; content now rotates in card order.
+    var contentOrderRandom = false
     // Optional storage keeps settings saved by older builds decodable. The key
-    // predates rest debt; it now switches the whole rest-debt feature.
+    // predates rest debt; it switches the rest-debt feature.
     var strengthenSkipRemindersValue: Bool? = nil
+    // Optional storage keeps settings saved by older builds decodable.
+    var showPreBreakNoticeValue: Bool? = nil
     // Optional storage keeps settings saved by older builds decodable.
     var backgroundModeValue: BackgroundMode? = nil
     var selectedBackgroundID: String? = nil
@@ -400,8 +414,8 @@ struct AppSettings: Codable, Equatable, Sendable {
     var eyeContents = [BreakContent(text: "看看远处，让眼睛放松一下")]
     var standContents = [
         BreakContent(text: "站起来走一走"),
-        BreakContent(text: "喝点水，活动一下肩颈"),
-        BreakContent(text: "伸展上半身，做几次深呼吸")
+        BreakContent(text: "伸展上半身，做几次深呼吸"),
+        BreakContent(text: "活动一下肩颈，放松后背")
     ]
 
     static let `default` = AppSettings()
@@ -446,11 +460,14 @@ struct AppSettings: Codable, Equatable, Sendable {
         set { strengthenSkipRemindersValue = newValue }
     }
 
+    var showPreBreakNotice: Bool {
+        get { showPreBreakNoticeValue ?? true }
+        set { showPreBreakNoticeValue = newValue }
+    }
+
     var backgroundMode: BackgroundMode {
         get {
             if let backgroundModeValue { return backgroundModeValue }
-            // Older settings did not persist a background mode. Treat a saved
-            // selection as intentional, otherwise use the calm light default.
             return selectedBackgroundID == nil && customBackgroundPath == nil ? .none : .fixed
         }
         set { backgroundModeValue = newValue }
@@ -514,8 +531,8 @@ struct AppSettings: Codable, Equatable, Sendable {
         switch target {
         case .break(let kind):
             return duration(for: kind)
-        case .habit(let id):
-            return habitConfig(id: id)?.overlayDuration ?? HabitReminderConfig.defaultWater.overlayDuration
+        case .habit:
+            return HabitSpacingPolicy.unattendedTimeout
         }
     }
 }
@@ -549,7 +566,11 @@ struct ScheduleSnapshot: Codable, Equatable, Sendable {
     var phaseDuration: TimeInterval = 20 * 60
     var pauseReasons: Set<PauseReason> = []
     var pausedAt: Date? = nil
+    /// End timestamp for timed manual pauses such as "Pause for 1 hour".
+    var manualPauseUntil: Date? = nil
     var currentContentID: UUID? = nil
+    /// Last shown content ID per break kind so content rotates in card order.
+    var lastBreakContentIDs: [String: UUID] = [:]
     var scheduledEyeBreaksSinceStand = 0
     var plannedBreakKind: BreakKind? = nil
     var currentBreakID: UUID? = nil
@@ -559,14 +580,12 @@ struct ScheduleSnapshot: Codable, Equatable, Sendable {
     /// When the current away span (idle, locked or asleep) began. Independent
     /// of `pausedAt`, which also covers manual pauses.
     var awayStartedAt: Date? = nil
+    /// When the most recent eye/stand break ended, used to space water overlays.
+    var lastRestEndedAt: Date? = nil
     /// Per-habit cooldown clock and last shown prompt.
     var habitStates: [String: HabitReminderRuntimeState] = [:]
     /// Dated habit check-in records (today's progress derives from these).
     var habitRecords: [HabitRecord] = []
-    /// Habit IDs coalesced into the active eye/stand break overlay.
-    var attachedHabitIDs: [String] = []
-    /// Subset of `attachedHabitIDs` checked off during the active break.
-    var completedAttachedHabitIDs: Set<String> = []
     /// Saved focus countdown while a standalone habit overlay temporarily runs.
     var suspendedWorkRemaining: TimeInterval? = nil
     var suspendedWorkDuration: TimeInterval? = nil
@@ -578,7 +597,9 @@ struct ScheduleSnapshot: Codable, Equatable, Sendable {
         case phaseDuration
         case pauseReasons
         case pausedAt
+        case manualPauseUntil
         case currentContentID
+        case lastBreakContentIDs
         case scheduledEyeBreaksSinceStand
         case plannedBreakKind
         case currentBreakID
@@ -588,6 +609,7 @@ struct ScheduleSnapshot: Codable, Equatable, Sendable {
         case completedEyeBreaks
         case awayPeriods
         case awayStartedAt
+        case lastRestEndedAt
         case habitStates
         case habitRecords
         case attachedHabitIDs
@@ -603,7 +625,9 @@ struct ScheduleSnapshot: Codable, Equatable, Sendable {
         phaseDuration: TimeInterval = 20 * 60,
         pauseReasons: Set<PauseReason> = [],
         pausedAt: Date? = nil,
+        manualPauseUntil: Date? = nil,
         currentContentID: UUID? = nil,
+        lastBreakContentIDs: [String: UUID] = [:],
         scheduledEyeBreaksSinceStand: Int = 0,
         plannedBreakKind: BreakKind? = nil,
         currentBreakID: UUID? = nil,
@@ -611,10 +635,9 @@ struct ScheduleSnapshot: Codable, Equatable, Sendable {
         recentBreaks: [BreakRecord] = [],
         awayPeriods: [AwayPeriod] = [],
         awayStartedAt: Date? = nil,
+        lastRestEndedAt: Date? = nil,
         habitStates: [String: HabitReminderRuntimeState] = [:],
         habitRecords: [HabitRecord] = [],
-        attachedHabitIDs: [String] = [],
-        completedAttachedHabitIDs: Set<String> = [],
         suspendedWorkRemaining: TimeInterval? = nil,
         suspendedWorkDuration: TimeInterval? = nil
     ) {
@@ -624,7 +647,9 @@ struct ScheduleSnapshot: Codable, Equatable, Sendable {
         self.phaseDuration = phaseDuration
         self.pauseReasons = pauseReasons
         self.pausedAt = pausedAt
+        self.manualPauseUntil = manualPauseUntil
         self.currentContentID = currentContentID
+        self.lastBreakContentIDs = lastBreakContentIDs
         self.scheduledEyeBreaksSinceStand = scheduledEyeBreaksSinceStand
         self.plannedBreakKind = plannedBreakKind
         self.currentBreakID = currentBreakID
@@ -632,10 +657,9 @@ struct ScheduleSnapshot: Codable, Equatable, Sendable {
         self.recentBreaks = recentBreaks
         self.awayPeriods = awayPeriods
         self.awayStartedAt = awayStartedAt
+        self.lastRestEndedAt = lastRestEndedAt
         self.habitStates = habitStates
         self.habitRecords = habitRecords
-        self.attachedHabitIDs = attachedHabitIDs
-        self.completedAttachedHabitIDs = completedAttachedHabitIDs
         self.suspendedWorkRemaining = suspendedWorkRemaining
         self.suspendedWorkDuration = suspendedWorkDuration
     }
@@ -648,7 +672,9 @@ struct ScheduleSnapshot: Codable, Equatable, Sendable {
         phaseDuration = try values.decodeIfPresent(TimeInterval.self, forKey: .phaseDuration) ?? 20 * 60
         pauseReasons = try values.decodeIfPresent(Set<PauseReason>.self, forKey: .pauseReasons) ?? []
         pausedAt = try values.decodeIfPresent(Date.self, forKey: .pausedAt)
+        manualPauseUntil = try values.decodeIfPresent(Date.self, forKey: .manualPauseUntil)
         currentContentID = try values.decodeIfPresent(UUID.self, forKey: .currentContentID)
+        lastBreakContentIDs = try values.decodeIfPresent([String: UUID].self, forKey: .lastBreakContentIDs) ?? [:]
         let legacyEyeBreaks = try values.decodeIfPresent(Int.self, forKey: .completedEyeBreaks) ?? 0
         scheduledEyeBreaksSinceStand = try values.decodeIfPresent(
             Int.self,
@@ -657,16 +683,15 @@ struct ScheduleSnapshot: Codable, Equatable, Sendable {
         plannedBreakKind = try values.decodeIfPresent(BreakKind.self, forKey: .plannedBreakKind)
         currentBreakID = try values.decodeIfPresent(UUID.self, forKey: .currentBreakID)
         currentBreakSource = try values.decodeIfPresent(BreakSource.self, forKey: .currentBreakSource)
-        // Older builds persisted a skip streak. Decode and discard it; rest debt
-        // is derived from dated break records and away periods instead.
         _ = try values.decodeIfPresent(Int.self, forKey: .consecutiveSkippedBreaks)
         recentBreaks = try values.decodeIfPresent([BreakRecord].self, forKey: .recentBreaks) ?? []
         awayPeriods = try values.decodeIfPresent([AwayPeriod].self, forKey: .awayPeriods) ?? []
         awayStartedAt = try values.decodeIfPresent(Date.self, forKey: .awayStartedAt)
+        lastRestEndedAt = try values.decodeIfPresent(Date.self, forKey: .lastRestEndedAt)
         habitStates = try values.decodeIfPresent([String: HabitReminderRuntimeState].self, forKey: .habitStates) ?? [:]
         habitRecords = try values.decodeIfPresent([HabitRecord].self, forKey: .habitRecords) ?? []
-        attachedHabitIDs = try values.decodeIfPresent([String].self, forKey: .attachedHabitIDs) ?? []
-        completedAttachedHabitIDs = try values.decodeIfPresent(Set<String>.self, forKey: .completedAttachedHabitIDs) ?? []
+        _ = try values.decodeIfPresent([String].self, forKey: .attachedHabitIDs)
+        _ = try values.decodeIfPresent(Set<String>.self, forKey: .completedAttachedHabitIDs)
         suspendedWorkRemaining = try values.decodeIfPresent(TimeInterval.self, forKey: .suspendedWorkRemaining)
         suspendedWorkDuration = try values.decodeIfPresent(TimeInterval.self, forKey: .suspendedWorkDuration)
     }
@@ -679,7 +704,9 @@ struct ScheduleSnapshot: Codable, Equatable, Sendable {
         try values.encode(phaseDuration, forKey: .phaseDuration)
         try values.encode(pauseReasons, forKey: .pauseReasons)
         try values.encodeIfPresent(pausedAt, forKey: .pausedAt)
+        try values.encodeIfPresent(manualPauseUntil, forKey: .manualPauseUntil)
         try values.encodeIfPresent(currentContentID, forKey: .currentContentID)
+        try values.encode(lastBreakContentIDs, forKey: .lastBreakContentIDs)
         try values.encode(scheduledEyeBreaksSinceStand, forKey: .scheduledEyeBreaksSinceStand)
         try values.encodeIfPresent(plannedBreakKind, forKey: .plannedBreakKind)
         try values.encodeIfPresent(currentBreakID, forKey: .currentBreakID)
@@ -687,10 +714,9 @@ struct ScheduleSnapshot: Codable, Equatable, Sendable {
         try values.encode(recentBreaks, forKey: .recentBreaks)
         try values.encode(awayPeriods, forKey: .awayPeriods)
         try values.encodeIfPresent(awayStartedAt, forKey: .awayStartedAt)
+        try values.encodeIfPresent(lastRestEndedAt, forKey: .lastRestEndedAt)
         try values.encode(habitStates, forKey: .habitStates)
         try values.encode(habitRecords, forKey: .habitRecords)
-        try values.encode(attachedHabitIDs, forKey: .attachedHabitIDs)
-        try values.encode(completedAttachedHabitIDs, forKey: .completedAttachedHabitIDs)
         try values.encodeIfPresent(suspendedWorkRemaining, forKey: .suspendedWorkRemaining)
         try values.encodeIfPresent(suspendedWorkDuration, forKey: .suspendedWorkDuration)
     }
@@ -701,6 +727,7 @@ struct ScheduleViewState: Equatable, Sendable {
     var remaining: TimeInterval
     var duration: TimeInterval
     var pauseReasons: Set<PauseReason>
+    var manualPauseUntil: Date? = nil
     var content: BreakContent?
     /// Non-nil when eye/stand are both disabled and the main timer is tracking
     /// the next due habit reminder instead.

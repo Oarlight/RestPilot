@@ -4,7 +4,7 @@ import IOKit
 
 @MainActor
 final class SystemMonitors {
-    var onIdleChanged: ((Bool) -> Void)?
+    var onIdleChanged: ((Bool, TimeInterval) -> Void)?
     var onLockChanged: ((Bool) -> Void)?
     var onSleepChanged: ((Bool) -> Void)?
     var onDisplaysChanged: (() -> Void)?
@@ -59,13 +59,14 @@ final class SystemMonitors {
     private func pollIdle() {
         let config = settings()
         guard config.pauseWhenIdle else {
-            if lastIdleState { lastIdleState = false; onIdleChanged?(false) }
+            if lastIdleState { lastIdleState = false; onIdleChanged?(false, 0) }
             return
         }
-        let idle = idleSeconds() >= Double(max(1, config.idleMinutes) * 60)
+        let elapsed = idleSeconds()
+        let idle = elapsed >= Double(max(1, config.idleMinutes) * 60)
         if idle != lastIdleState {
             lastIdleState = idle
-            onIdleChanged?(idle)
+            onIdleChanged?(idle, idle ? elapsed : 0)
         }
     }
 

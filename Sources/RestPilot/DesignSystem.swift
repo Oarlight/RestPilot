@@ -65,7 +65,6 @@ enum RestPilotTheme {
 
 enum MenuPopoverMetrics {
     static let width: CGFloat = 316
-    static let height: CGFloat = 422
 }
 
 /// Elevated rounded surface that groups related rows on the canvas.

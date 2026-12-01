@@ -2,12 +2,20 @@ import AppKit
 import SwiftUI
 
 struct MenuPopoverView: View {
-    let engine: ScheduleEngine
-    let settings: AppSettings
+    @ObservedObject var engine: ScheduleEngine
+    private let overrideSettings: AppSettings?
     let openSettings: () -> Void
     @State private var now = Date()
     @State private var showingCustomAmount = false
     @State private var customAmountText = ""
+
+    init(engine: ScheduleEngine, settings: AppSettings? = nil, openSettings: @escaping () -> Void) {
+        self.engine = engine
+        self.overrideSettings = settings
+        self.openSettings = openSettings
+    }
+
+    private var settings: AppSettings { overrideSettings ?? engine.settings }
 
     var body: some View {
         let state = engine.viewState(now: now)
@@ -22,6 +30,9 @@ struct MenuPopoverView: View {
                     timerRow(state)
                     progressBar(state)
                     activitySummaryRow(summary, debt: debt)
+                    if settings.hasAnyPlan && !state.isStopped {
+                        timerActions(state)
+                    }
                 }
             }
 
@@ -29,20 +40,19 @@ struct MenuPopoverView: View {
                 habitProgressCard(primaryHabit)
             }
 
-            if settings.hasAnyPlan {
-                quickBreakRow(habits: habits)
-            } else {
+            if settings.hasCadencePlan {
+                quickBreakRow
+            } else if !settings.hasAnyPlan {
                 noPlanHint
             }
 
-            Spacer(minLength: 0)
-
-            footerRow(state)
+            footerRow
         }
         .padding(.horizontal, 12)
         .padding(.top, 12)
         .padding(.bottom, 6)
-        .frame(width: MenuPopoverMetrics.width, height: MenuPopoverMetrics.height)
+        .frame(width: MenuPopoverMetrics.width)
+        .fixedSize(horizontal: false, vertical: true)
         .background(RestPilotTheme.canvas)
         .tint(RestPilotTheme.active)
         .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { now = $0 }
@@ -92,6 +102,8 @@ struct MenuPopoverView: View {
                     .contentShape(Circle())
             }
             .buttonStyle(SoftPressStyle())
+            .disabled(!settings.hasAnyPlan)
+            .opacity(settings.hasAnyPlan ? 1 : 0.45)
             .help(primaryActionTitle(state))
             .accessibilityLabel(primaryActionTitle(state))
         }
@@ -121,6 +133,44 @@ struct MenuPopoverView: View {
                 metricChip("延后", value: "\(summary.snoozed)")
             }
         }
+    }
+
+    private func timerActions(_ state: ScheduleViewState) -> some View {
+        let isManuallyPaused = state.pauseReasons.contains(.manual)
+        return HStack(spacing: 6) {
+            if settings.hasCadencePlan {
+                Group {
+                    timerAction("延后 5 分钟") { engine.snoozeUpcomingBreak(minutes: 5) }
+                    timerAction("跳过") { engine.skipUpcomingBreak() }
+                }
+                .disabled(state.isPaused)
+                .opacity(state.isPaused ? 0.45 : 1)
+            }
+
+            timerAction(isManuallyPaused ? "恢复计时" : "暂停 1 小时") {
+                if isManuallyPaused {
+                    engine.toggleManualPause()
+                } else {
+                    engine.pauseFor(minutes: 60)
+                }
+            }
+        }
+    }
+
+    private func timerAction(_ title: String, action: @escaping () -> Void) -> some View {
+        Button {
+            action()
+            now = Date()
+        } label: {
+            Text(title)
+                .font(.system(size: 11, weight: .medium))
+                .frame(maxWidth: .infinity)
+                .frame(height: 26)
+                .background(RestPilotTheme.fill, in: Capsule())
+                .contentShape(Capsule())
+        }
+        .buttonStyle(SoftPressStyle())
+        .foregroundStyle(RestPilotTheme.inkSecondary)
     }
 
     private func metricChip(_ label: String, value: String, tint: Color? = nil) -> some View {
@@ -319,7 +369,7 @@ struct MenuPopoverView: View {
 
     private func customAmountInputRow(_ habit: HabitViewState) -> some View {
         let parsed = Int(customAmountText.trimmingCharacters(in: .whitespaces)) ?? 0
-        let valid = parsed >= 10 && parsed <= 3000
+        let valid = parsed >= 1 && parsed <= 3000
         return HStack(spacing: 6) {
             HStack(spacing: 4) {
                 TextField("输入毫升", text: $customAmountText)
@@ -367,13 +417,11 @@ struct MenuPopoverView: View {
         }
     }
 
-    private func quickBreakRow(habits: [HabitViewState]) -> some View {
-        let count = (settings.eyeEnabled ? 1 : 0) + (settings.standEnabled ? 1 : 0) + (habits.isEmpty ? 0 : 1)
-        let compact = count >= 3
-        return HStack(spacing: 7) {
+    private var quickBreakRow: some View {
+        HStack(spacing: 7) {
             if settings.eyeEnabled {
                 quickBreakButton(
-                    compact ? "护眼" : "眼睛休息",
+                    "眼睛休息",
                     systemImage: "eye",
                     tint: RestPilotTheme.active,
                     surface: RestPilotTheme.activeSurface
@@ -381,19 +429,11 @@ struct MenuPopoverView: View {
             }
             if settings.standEnabled {
                 quickBreakButton(
-                    compact ? "站立" : "站立休息",
+                    "站立休息",
                     systemImage: "figure.walk",
                     tint: RestPilotTheme.stand,
                     surface: RestPilotTheme.standSurface
                 ) { engine.startBreak(.stand) }
-            }
-            if let habit = habits.first {
-                quickBreakButton(
-                    compact ? "喝水" : habit.config.title,
-                    systemImage: habit.config.icon,
-                    tint: RestPilotTheme.water,
-                    surface: RestPilotTheme.waterSurface
-                ) { engine.startHabitBreak(habit.config.id) }
             }
         }
     }
@@ -439,7 +479,7 @@ struct MenuPopoverView: View {
         .buttonStyle(SoftPressStyle())
     }
 
-    private func footerRow(_ state: ScheduleViewState) -> some View {
+    private var footerRow: some View {
         VStack(spacing: 4) {
             Rectangle()
                 .fill(RestPilotTheme.hairline)
@@ -449,12 +489,6 @@ struct MenuPopoverView: View {
                 footerButton("重新计时") {
                     engine.resetWork()
                     now = Date()
-                }
-                if !state.isStopped {
-                    footerButton("停止") {
-                        engine.stopSchedule()
-                        now = Date()
-                    }
                 }
                 Spacer()
                 footerIcon("gearshape", help: "设置", action: openSettings)
@@ -518,7 +552,7 @@ struct MenuPopoverView: View {
         if habit.isStopped { return "计时已停止" }
         if habit.isGoalMet { return "今日目标已达成" }
         if habit.isPaused { return "已暂停 · \(formattedShortRemaining(habit.remaining))后提醒" }
-        if habit.remaining <= 0 { return "即将随下次休息一起提醒" }
+        if habit.remaining <= 0 { return "稍后独立提醒" }
         return "\(formattedShortRemaining(habit.remaining))后提醒"
     }
 
@@ -548,6 +582,14 @@ struct MenuPopoverView: View {
 
     private func statusLabel(_ state: ScheduleViewState) -> String {
         if state.isStopped { return "已停止" }
+        if let until = state.manualPauseUntil {
+            let format = Date.VerbatimFormatStyle(
+                format: "\(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)):\(minute: .twoDigits)",
+                timeZone: .current,
+                calendar: .current
+            )
+            return "暂停至 \(until.formatted(format))"
+        }
         if state.isPaused { return "已暂停" }
         if case .resting = state.phase { return "休息中" }
         if case .habitResting = state.phase { return "喝水中" }
@@ -573,10 +615,10 @@ struct MenuPopoverView: View {
 
     private func primaryActionTitle(_ state: ScheduleViewState) -> String {
         if state.isStopped { return "开始" }
-        return state.isPaused ? "继续" : "暂停"
+        return state.pauseReasons.contains(.manual) ? "继续" : "暂停"
     }
 
     private func primaryActionIcon(_ state: ScheduleViewState) -> String {
-        state.isStopped || state.isPaused ? "play.fill" : "pause.fill"
+        state.isStopped || state.pauseReasons.contains(.manual) ? "play.fill" : "pause.fill"
     }
 }

@@ -12,6 +12,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ScheduleEngineDelegate
     private var settings: AppSettings = .default
     private var engine: ScheduleEngine!
     private let overlays = OverlayController()
+    private let noticeController = BreakNoticeController()
     private var monitors: SystemMonitors!
     private let logger = Logger(subsystem: "local.nidhogg.RestPilot", category: "schedule")
 
@@ -28,34 +29,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ScheduleEngineDelegate
             button.action = #selector(togglePopover)
             button.target = self
         }
-        rebuildPopover()
+        configurePopover()
 
         monitors = SystemMonitors { [weak self] in self?.settings ?? .default }
-        monitors.onIdleChanged = { [weak self] idle in
-            guard let self else { return }
-            switch self.engine.snapshot.phase {
-            case .working, .snoozed:
-                self.engine.setPaused(idle, reason: .idle)
-            case .resting, .habitResting, .stopped:
-                if !idle {
-                    self.engine.setPaused(false, reason: .idle)
-                }
-            }
+        monitors.onIdleChanged = { [weak self] idle, elapsed in
+            self?.engine.setPaused(idle, reason: .idle, idleElapsed: elapsed)
         }
         monitors.onLockChanged = { [weak self] locked in
-            guard let self, self.settings.pauseWhenLocked else { return }
-            self.engine.setPaused(locked, reason: .screenLocked)
+            guard let self else { return }
+            if self.settings.pauseWhenLocked {
+                self.engine.setPaused(locked, reason: .screenLocked)
+            } else if !locked {
+                self.engine.tick()
+            }
         }
         monitors.onSleepChanged = { [weak self] sleeping in self?.engine.setPaused(sleeping, reason: .systemSleeping) }
         monitors.onDisplaysChanged = { [weak self] in
             guard let self else { return }
-            switch self.engine.snapshot.phase {
-            case .resting:
-                self.overlays.show(engine: self.engine, settings: self.settings)
-            case .habitResting:
-                self.overlays.showHabit(engine: self.engine, settings: self.settings)
-            case .working, .snoozed, .stopped:
-                break
+            if self.engine.snapshot.phase.isOverlayActive {
+                self.overlays.rebuild()
             }
         }
         engine.clearTransientPauseReasons()
@@ -81,6 +73,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ScheduleEngineDelegate
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        noticeController.hide()
         store.saveSnapshot(engine.snapshot)
         store.saveSettings(settings)
         monitors.stop()
@@ -88,22 +81,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ScheduleEngineDelegate
     }
 
     @objc private func togglePopover() {
-        guard let button = statusItem.button else { return }
+        guard let button = statusItem.button, let contentView = popover.contentViewController?.view else { return }
         if popover.isShown {
             popover.performClose(nil)
         } else {
-            rebuildPopover()
+            contentView.layoutSubtreeIfNeeded()
+            popover.contentSize = contentView.fittingSize
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             NSApp.activate(ignoringOtherApps: true)
         }
     }
 
-    private func rebuildPopover() {
+    private func configurePopover() {
         popover.behavior = .transient
-        popover.contentSize = NSSize(width: MenuPopoverMetrics.width, height: MenuPopoverMetrics.height)
         popover.contentViewController = NSHostingController(rootView: MenuPopoverView(
             engine: engine,
-            settings: settings,
             openSettings: { [weak self] in self?.openPreferences() }
         ))
     }
@@ -118,7 +110,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ScheduleEngineDelegate
                     guard let self else { return }
                     let shouldRestorePreferences = self.preferencesWindow?.isVisible == true
                     self.overlays.showPreview(target: target, settings: value) { [weak self] in
-                        guard shouldRestorePreferences, let self else { return }
+                        guard shouldRestorePreferences,
+                              let self,
+                              !self.engine.snapshot.phase.isOverlayActive else { return }
                         self.preferencesWindow?.makeKeyAndOrderFront(nil)
                         NSApp.activate(ignoringOtherApps: true)
                     }
@@ -149,30 +143,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ScheduleEngineDelegate
         settings = value
         store.saveSettings(value)
         engine.updateSettings(value)
-        rebuildPopover()
-        updateStatusItem()
+    }
+
+    private func updateNotice() {
+        noticeController.update(
+            notice: engine.activePreBreakNotice(),
+            onSnooze: { [weak self] in self?.engine.snoozeUpcomingBreak(minutes: 5) },
+            onSkip: { [weak self] in self?.engine.skipUpcomingBreak() }
+        )
     }
 
     func scheduleEngineDidTick(_ engine: ScheduleEngine) {
         updateStatusItem()
+        updateNotice()
     }
 
     func scheduleEngineDidChangeState(_ engine: ScheduleEngine) {
         store.saveSnapshot(engine.snapshot)
         updateStatusItem()
+        updateNotice()
+        if popover.isShown, let contentView = popover.contentViewController?.view {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.popover.isShown else { return }
+                contentView.layoutSubtreeIfNeeded()
+                let targetSize = contentView.fittingSize
+                if abs(self.popover.contentSize.height - targetSize.height) > 1 {
+                    self.popover.contentSize = targetSize
+                }
+            }
+        }
     }
 
     func scheduleEngine(_ engine: ScheduleEngine, didEnterBreak kind: BreakKind) {
+        noticeController.hide()
         popover.performClose(nil)
         if let session = engine.activeBreakSession() {
             logger.info(
-                "break_enter id=\(session.id.uuidString, privacy: .public) kind=\(kind.rawValue, privacy: .public) source=\(session.source.rawValue, privacy: .public) eye_slots=\(engine.snapshot.scheduledEyeBreaksSinceStand) attached_habits=\(session.attachedHabits.map(\.id).joined(separator: ","), privacy: .public)"
+                "break_enter id=\(session.id.uuidString, privacy: .public) kind=\(kind.rawValue, privacy: .public) source=\(session.source.rawValue, privacy: .public) eye_slots=\(engine.snapshot.scheduledEyeBreaksSinceStand)"
             )
         }
         overlays.show(engine: engine, settings: settings)
     }
 
     func scheduleEngine(_ engine: ScheduleEngine, didEnterHabit habitID: String) {
+        noticeController.hide()
         popover.performClose(nil)
         if let session = engine.activeHabitSession() {
             logger.info(
