@@ -90,21 +90,11 @@ struct PreferencesView: View {
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 9) {
-                IconBadge(
-                    systemImage: "sparkles",
-                    tint: RestPilotTheme.active,
-                    surface: RestPilotTheme.activeSurface,
-                    size: 28,
-                    iconSize: 13
-                )
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("RestPilot")
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundStyle(RestPilotTheme.ink)
-                    Text("本地休息助手")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(RestPilotTheme.inkTertiary)
-                }
+                appLogoView
+                Text("RestPilot")
+                    .font(.system(size: 14.5, weight: .semibold))
+                    .foregroundStyle(RestPilotTheme.ink)
+                    .lineLimit(1)
             }
             .padding(.horizontal, 10)
             .padding(.top, 6)
@@ -121,6 +111,35 @@ struct PreferencesView: View {
         .frame(maxHeight: .infinity)
         .background(RestPilotTheme.sidebar)
     }
+
+    @ViewBuilder private var appLogoView: some View {
+        if let icon = Self.brandAppIcon {
+            Image(nsImage: icon)
+                .resizable()
+                .interpolation(.high)
+                .scaledToFit()
+                .frame(width: 28, height: 28)
+        } else {
+            IconBadge(
+                systemImage: "bird.fill",
+                tint: RestPilotTheme.active,
+                surface: RestPilotTheme.activeSurface,
+                size: 28,
+                iconSize: 13
+            )
+        }
+    }
+
+    private static let brandAppIcon: NSImage? = {
+        if let url = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
+           let image = NSImage(contentsOf: url) {
+            return image
+        }
+        if let image = NSApp?.applicationIconImage, Bundle.main.bundleURL.pathExtension == "app" {
+            return image
+        }
+        return nil
+    }()
 
     private func sidebarRow(_ section: SettingsSection) -> some View {
         let selected = (selection ?? .general) == section

@@ -15,6 +15,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ScheduleEngineDelegate
     private let noticeController = BreakNoticeController()
     private var monitors: SystemMonitors!
     private let logger = Logger(subsystem: "local.nidhogg.RestPilot", category: "schedule")
+    private let statusItemFont = NSFont.monospacedDigitSystemFont(
+        ofSize: NSFont.menuBarFont(ofSize: 0).pointSize,
+        weight: .regular
+    )
+    private var lastStatusTitle: String?
+    private var lastStatusSymbol: String?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -24,6 +30,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ScheduleEngineDelegate
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = statusItem.button {
+            button.font = statusItemFont
             button.image = NSImage(systemSymbolName: "figure.walk", accessibilityDescription: "RestPilot")
             button.imagePosition = .imageLeading
             button.action = #selector(togglePopover)
@@ -207,14 +214,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ScheduleEngineDelegate
     }
 
     private func updateStatusItem() {
+        guard let button = statusItem.button else { return }
         let state = engine.viewState()
         let hasTimer = !state.isStopped && (settings.hasCadencePlan || state.primaryHabitID != nil)
+        let title: String
         if settings.showTimeInMenuBar, hasTimer {
             let seconds = max(0, Int(ceil(state.remaining)))
-            statusItem.button?.title = String(format: " %02d:%02d", seconds / 60, seconds % 60)
+            title = String(format: " %02d:%02d", seconds / 60, seconds % 60)
         } else {
-            statusItem.button?.title = ""
+            title = ""
         }
+        if title != lastStatusTitle {
+            lastStatusTitle = title
+            button.attributedTitle = NSAttributedString(
+                string: title,
+                attributes: [.font: statusItemFont]
+            )
+        }
+
         let symbol: String
         if state.isStopped {
             symbol = "stop.circle"
@@ -227,9 +244,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ScheduleEngineDelegate
         } else {
             symbol = "figure.walk"
         }
-        statusItem.button?.image = NSImage(
-            systemSymbolName: symbol,
-            accessibilityDescription: "RestPilot"
-        )
+        if symbol != lastStatusSymbol {
+            lastStatusSymbol = symbol
+            button.image = NSImage(
+                systemSymbolName: symbol,
+                accessibilityDescription: "RestPilot"
+            )
+        }
     }
 }
