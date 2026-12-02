@@ -42,7 +42,15 @@
 
 ## 下载与安装
 
-1. 前往 [**GitHub Releases**](https://github.com/Oarlight/RestPilot/releases/latest) 下载 **`RestPilot-v*-macos-universal.dmg`**（同时支持 Apple Silicon 与 Intel Mac）。
+**Homebrew：**
+
+```bash
+brew install --cask oarlight/tap/restpilot
+```
+
+**或直接下载安装包：**
+
+1. 前往 [**GitHub Releases**](https://github.com/Oarlight/RestPilot/releases/latest) 下载 **`RestPilot-v*-macos-universal.dmg`**（Apple Silicon & Intel 通用）。
 2. 打开 DMG，将 **RestPilot** 拖入「应用程序」文件夹即可直接运行。
 
 > [!NOTE]

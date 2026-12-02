@@ -42,7 +42,15 @@
 
 ## Install
 
-1. Download **`RestPilot-v*-macos-universal.dmg`** from [**GitHub Releases**](https://github.com/Oarlight/RestPilot/releases/latest) (supports Apple Silicon & Intel).
+**Homebrew:**
+
+```bash
+brew install --cask oarlight/tap/restpilot
+```
+
+**Or direct download:**
+
+1. Download **`RestPilot-v*-macos-universal.dmg`** from [**GitHub Releases**](https://github.com/Oarlight/RestPilot/releases/latest) (Apple Silicon & Intel).
 2. Open the DMG and drag **RestPilot** into **Applications**.
 
 > [!NOTE]

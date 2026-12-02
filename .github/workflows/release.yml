@@ -86,7 +86,9 @@ jobs:
           cat <<'EOF' > release-notes.md
           ### 下载安装 / Download & Install
 
-          下载下方 **`RestPilot-${TAG}-macos-universal.dmg`**（支持 Apple Silicon & Intel Mac），打开后将 `RestPilot.app` 拖入「应用程序」文件夹即可直接使用。
+          **Homebrew**：`brew install --cask oarlight/tap/restpilot`
+
+          或下载下方 **`RestPilot-${TAG}-macos-universal.dmg`**（支持 Apple Silicon & Intel Mac），打开后将 `RestPilot.app` 拖入「应用程序」文件夹即可直接使用。
 
           > **首次打开提示**：应用未做 Apple 商业公证，如被 Gatekeeper 拦截，在终端运行：
           > ```bash
@@ -102,3 +104,23 @@ jobs:
             --notes "$(cat release-notes.md)" \
             --generate-notes \
             --verify-tag
+
+      - name: 更新 Homebrew Cask
+        if: ${{ env.HOMEBREW_TAP_TOKEN != '' }}
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAG: ${{ needs.package.outputs.version }}
+        run: |
+          VERSION="${TAG#v}"
+          DMG_SHA256=$(awk '/\.dmg$/ {print $1}' release/SHA256SUMS.txt)
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/Oarlight/homebrew-tap.git" tap
+          cd tap
+          sed -i "s/^  version \".*\"/  version \"${VERSION}\"/" Casks/restpilot.rb
+          sed -i "s/^  sha256 \".*\"/  sha256 \"${DMG_SHA256}\"/" Casks/restpilot.rb
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git diff --quiet Casks/restpilot.rb; then
+            git add Casks/restpilot.rb
+            git commit -m "chore: 更新 RestPilot Cask 至 ${TAG}"
+            git push origin main
+          fi
