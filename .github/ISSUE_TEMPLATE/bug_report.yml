@@ -1,0 +1,25 @@
+name: Bug Report / 问题反馈
+description: Report a bug or unexpected behavior in RestPilot
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: RestPilot Version / 版本号
+      placeholder: e.g. v0.1.1
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS Version & Chip / 系统与芯片
+      placeholder: e.g. macOS 15.3, Apple Silicon (M3)
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened? / 问题描述与复现步骤
+      placeholder: Describe what happened and how to reproduce it.
+    validations:
+      required: true

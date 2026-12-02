@@ -83,7 +83,22 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.package.outputs.version }}
         run: |
+          cat <<'EOF' > release-notes.md
+          ### 下载安装 / Download & Install
+
+          下载下方 **`RestPilot-${TAG}-macos-universal.dmg`**（支持 Apple Silicon & Intel Mac），打开后将 `RestPilot.app` 拖入「应用程序」文件夹即可直接使用。
+
+          > **首次打开提示**：应用未做 Apple 商业公证，如被 Gatekeeper 拦截，在终端运行：
+          > ```bash
+          > xattr -cr /Applications/RestPilot.app
+          > ```
+          > 或在「系统设置 → 隐私与安全性」点击「仍要打开」。
+
+          ---
+          EOF
+          sed -i "s/\${TAG}/${TAG}/g" release-notes.md
           gh release create "${TAG}" release/* \
             --title "RestPilot ${TAG}" \
+            --notes "$(cat release-notes.md)" \
             --generate-notes \
             --verify-tag
