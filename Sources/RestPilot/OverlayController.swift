@@ -14,6 +14,14 @@ enum OverlayTone: Sendable {
     }
 }
 
+/// Who ends the overlay decides how it leaves: a countdown that runs out
+/// fades away slowly, while an explicit user action leaves quickly so the
+/// user is back at work without waiting on the animation.
+enum OverlayDismissal {
+    case natural
+    case userAction
+}
+
 @MainActor
 final class InteractiveOverlayPanel: NSPanel {
     override var canBecomeKey: Bool { true }
@@ -35,8 +43,9 @@ final class OverlayController {
     private var transitionID = 0
     private var previewTimeout: DispatchWorkItem?
     private var previewDismissHandler: (() -> Void)?
-    private let enterDuration: TimeInterval = 0.45
-    private let exitDuration: TimeInterval = 0.30
+    private let enterDuration: TimeInterval = 1.8
+    private let naturalExitDuration: TimeInterval = 1.2
+    private let userExitDuration: TimeInterval = 0.35
 
     func show(engine: ScheduleEngine, settings: AppSettings) {
         guard let session = engine.activeBreakSession() else { return }
@@ -104,12 +113,12 @@ final class OverlayController {
                 settings: settings,
                 backgroundPath: self?.backgroundPath,
                 deadline: deadline,
-                close: { self?.hide() }
+                close: { self?.hide(.userAction) }
             ))
         }
         let timeout = DispatchWorkItem { [weak self] in
             guard self?.isPreview == true else { return }
-            self?.hide()
+            self?.hide(.natural)
         }
         previewTimeout = timeout
         DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: timeout)
@@ -155,7 +164,7 @@ final class OverlayController {
             return
         }
 
-        close(outgoing, animated: true)
+        close(outgoing, animated: true, dismissal: .natural)
         DispatchQueue.main.async { [weak self] in
             guard let self, self.transitionID == currentTransition else { return }
             NSAnimationContext.runAnimationGroup { context in
@@ -202,7 +211,7 @@ final class OverlayController {
         return result
     }
 
-    func hide() {
+    func hide(_ dismissal: OverlayDismissal) {
         cancelPreviewTimeout()
         transitionID &+= 1
         let outgoing = windows
@@ -213,6 +222,7 @@ final class OverlayController {
         close(
             outgoing,
             animated: settings.fadeInOverlay,
+            dismissal: dismissal,
             completion: onDismiss
         )
     }
@@ -225,6 +235,7 @@ final class OverlayController {
     private func close(
         _ windows: [NSWindow],
         animated: Bool,
+        dismissal: OverlayDismissal = .natural,
         completion: (() -> Void)? = nil
     ) {
         guard !windows.isEmpty else {
@@ -236,15 +247,26 @@ final class OverlayController {
             completion?()
             return
         }
+        let duration: TimeInterval
+        let timing: CAMediaTimingFunctionName
+        switch dismissal {
+        case .natural:
+            duration = naturalExitDuration
+            timing = .easeInEaseOut
+        case .userAction:
+            // Drop visibly from the first frame so the click feels answered.
+            duration = userExitDuration
+            timing = .easeOut
+        }
         windows.forEach { $0.ignoresMouseEvents = true }
         NSAnimationContext.runAnimationGroup { context in
-            context.duration = exitDuration
-            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            context.duration = duration
+            context.timingFunction = CAMediaTimingFunction(name: timing)
             for window in windows {
                 window.animator().alphaValue = 0
             }
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + exitDuration) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration) {
             windows.forEach { $0.orderOut(nil) }
             completion?()
         }

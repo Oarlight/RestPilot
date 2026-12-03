@@ -207,7 +207,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ScheduleEngineDelegate
         logger.info(
             "break_end outcome=\(outcome.rawValue, privacy: .public) rest_debt_s=\(Int(engine.restDebt())) next=\(engine.nextScheduledBreakKind()?.rawValue ?? "none", privacy: .public)"
         )
-        overlays.hide()
+        // Only a countdown that runs out is a natural ending. Every other
+        // outcome is an explicit action (skip, snooze, logging a cup, ending
+        // or stopping) or an interruption while the user is away, where the
+        // fade is not seen anyway.
+        overlays.hide(outcome == .completed ? .natural : .userAction)
         if outcome == .completed, settings.playSoundWhenBreakEnds {
             NSSound(named: NSSound.Name(settings.endSoundName))?.play()
         }
