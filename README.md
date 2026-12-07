@@ -75,6 +75,6 @@ open outputs/RestPilot.app
 
 ## Privacy & License
 
-All settings, hydration logs, and custom images stay strictly on your Mac — RestPilot makes zero network requests.
+All settings and hydration logs stay strictly on your Mac — RestPilot makes zero network requests.
 
 Released under the [MIT License](LICENSE).

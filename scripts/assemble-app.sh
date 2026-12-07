@@ -17,10 +17,6 @@ cp "${BINARY}" "${OUTPUT}/Contents/MacOS/${APP_NAME}"
 chmod +x "${OUTPUT}/Contents/MacOS/${APP_NAME}"
 cp "${ROOT}/Resources/Info.plist" "${OUTPUT}/Contents/Info.plist"
 cp "${ROOT}/Resources/AppIcon.icns" "${OUTPUT}/Contents/Resources/AppIcon.icns"
-cp -R "${ROOT}/Resources/Backgrounds" "${OUTPUT}/Contents/Resources/Backgrounds"
-cp -R \
-  "${ROOT}/Resources/BackgroundThumbnails" \
-  "${OUTPUT}/Contents/Resources/BackgroundThumbnails"
 
 # An ad-hoc signature seals the complete bundle for integrity. It does not use
 # a Developer ID certificate and does not notarize the app with Apple.

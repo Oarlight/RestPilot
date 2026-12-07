@@ -75,6 +75,6 @@ open outputs/RestPilot.app
 
 ## 隐私与许可
 
-所有设置、饮水记录与自定义图片只保存在你的 Mac 本地，应用不会发起任何网络请求。
+所有设置与饮水记录只保存在你的 Mac 本地，应用不会发起任何网络请求。
 
 基于 [MIT License](LICENSE) 开源。

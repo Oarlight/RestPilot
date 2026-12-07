@@ -516,37 +516,43 @@ import Testing
     #expect(engine.restDebt(now: endedAt) == 198)
 }
 
-@Test func overlayActionLayoutStaysSeparatedOnConnectedDisplays() throws {
-    for height: CGFloat in [1_080, 1_117, 1_152] {
-        let positions = BreakPresentationLayout.positions(
-            containerHeight: height,
-            contentHeight: 631,
-            actionHeight: OverlayActionControlSize.regular.height
-        )
-        let actionCenter = try #require(positions.actionCenterY)
-        let halfAction = OverlayActionControlSize.regular.height / 2
-        let visibleGap = actionCenter - halfAction - (positions.contentCenterY + 315.5)
-
-        #expect(visibleGap >= 64)
-        #expect(actionCenter + halfAction <= height - 72)
-    }
+@Test func standStepsLightUpInEqualSlicesOfTheBreak() {
+    #expect(StandRestSteps.activeIndex(remaining: 300, total: 300) == 0)
+    #expect(StandRestSteps.activeIndex(remaining: 226, total: 300) == 0)
+    #expect(StandRestSteps.activeIndex(remaining: 225, total: 300) == 1)
+    #expect(StandRestSteps.activeIndex(remaining: 150, total: 300) == 2)
+    #expect(StandRestSteps.activeIndex(remaining: 1, total: 300) == 3)
+    #expect(StandRestSteps.activeIndex(remaining: 0, total: 300) == 3)
+    // Extended breaks and missing totals stay in range.
+    #expect(StandRestSteps.activeIndex(remaining: 400, total: 300) == 0)
+    #expect(StandRestSteps.activeIndex(remaining: 10, total: 0) == 0)
 }
 
-@Test func compactOverlayPreviewUsesExplicitLegibleControlMetrics() throws {
-    let positions = BreakPresentationLayout.positions(
-        containerHeight: 360,
-        contentHeight: 188,
-        actionHeight: OverlayActionControlSize.compact.height
-    )
-    let actionCenter = try #require(positions.actionCenterY)
-    let visibleGap = actionCenter
-        - OverlayActionControlSize.compact.height / 2
-        - (positions.contentCenterY + 94)
+@Test func cupArtGrowsWithTheAmount() {
+    #expect(CupArtKind(amount: 150) == .shortGlass)
+    #expect(CupArtKind(amount: 199) == .shortGlass)
+    #expect(CupArtKind(amount: 200) == .tallGlass)
+    #expect(CupArtKind(amount: 399) == .tallGlass)
+    #expect(CupArtKind(amount: 400) == .bottle)
+    #expect(CupArtKind(amount: 1_000) == .bottle)
+}
 
-    #expect(visibleGap >= 32)
-    #expect(OverlayActionControlSize.compact.fontSize == 13)
-    #expect(OverlayActionControlSize.regular.fontSize == 15)
-    #expect(OverlayActionControlSize.regular.height == 44)
+@Test func eyeBreakCallsYouBackOnlyInItsLastSeconds() {
+    #expect(!EyeRestContent.isReturning(remaining: 20, total: 20))
+    #expect(!EyeRestContent.isReturning(remaining: 2.5, total: 20))
+    #expect(EyeRestContent.isReturning(remaining: 2, total: 20))
+    #expect(EyeRestContent.isReturning(remaining: 0, total: 20))
+    #expect(!EyeRestContent.isReturning(remaining: 0, total: 0))
+}
+
+@Test func eyeMessageSplitsIntoHeadlineAndDetail() {
+    let split = EyeRestContent.split("看向窗外，或房间里最远的地方")
+    #expect(split.headline == "看向窗外")
+    #expect(split.detail == "或房间里最远的地方")
+
+    #expect(EyeRestContent.split("闭上眼睛休息一下").detail == nil)
+    #expect(EyeRestContent.split("，开头就是逗号").headline == "，开头就是逗号")
+    #expect(EyeRestContent.split("这一句的前半段已经长到不适合单独做标题了，后半段").detail == nil)
 }
 
 @MainActor
@@ -568,73 +574,50 @@ import Testing
     }
 
     for display in displaySizes {
-        let settings = AppSettings.default
-        // One display also shows the rest-debt line so that state is covered.
+        // One display also shows the rest-debt line, another the call back.
         let owesRest = display.name == "laptop"
-        let view = ZStack {
-            OverlayBackground(settings: settings, backgroundPath: nil)
-            BreakPresentation(
-                eyebrow: "眼睛休息",
-                time: owesRest ? "00:26" : "00:20",
-                progress: owesRest ? 0.65 : 1,
-                content: BreakContent(text: "看看远处，让眼睛放松一下"),
-                settings: settings,
-                hasBackgroundImage: false,
-                reminderMessage: owesRest ? "今天还欠 23 分钟休息 · 这次延长 20 秒" : nil,
-                snoozeAction: {},
-                secondaryTitle: "跳过",
-                secondaryAction: {}
-            )
-        }
-        .frame(width: display.size.width, height: display.size.height)
+        let returning = display.name == "external-2k"
+        let pages: [(name: String, scheme: ColorScheme, view: AnyView)] = [
+            ("eye", .dark, AnyView(EyeRestPage(
+                message: "看向窗外，或房间里最远的地方",
+                remaining: returning ? 1 : 13,
+                total: 20,
+                showsCountdown: true,
+                endsWithSound: true,
+                note: owesRest ? "今天还欠 23 分钟休息 · 本次多休 20 秒补足" : nil,
+                actions: RestPageActions(snoozeTitle: "延后 5 分钟", snooze: {}, secondaryTitle: "跳过", secondary: {})
+            ))),
+            ("stand", .light, AnyView(StandRestPage(
+                title: "站起来走一走",
+                remaining: 170,
+                total: 300,
+                showsCountdown: true,
+                endsWithSound: true,
+                note: owesRest ? "今天还欠 23 分钟休息" : nil,
+                actions: RestPageActions(snoozeTitle: "延后 5 分钟", snooze: {}, secondaryTitle: "跳过", secondary: {})
+            ))),
+            ("stand-dark", .dark, AnyView(StandRestPage(
+                title: "伸展上半身，做几次深呼吸",
+                remaining: 40,
+                total: 300,
+                showsCountdown: true,
+                endsWithSound: false,
+                actions: RestPageActions(secondaryTitle: "结束休息", secondary: {})
+            )))
+        ]
 
-        let image = try renderAppKitSnapshot(view, size: display.size)
+        for page in pages {
+            let view = page.view
+                .environment(\.colorScheme, page.scheme)
+                .frame(width: display.size.width, height: display.size.height)
+            let image = try renderAppKitSnapshot(view, size: display.size)
+            #expect(image.size == display.size)
 
-        #expect(image.size == display.size)
-
-        if let outputDirectory {
-            let output = URL(fileURLWithPath: outputDirectory)
-                .appendingPathComponent("\(display.name).png")
-            try writePNG(image, to: output)
-        }
-    }
-
-    // Photo backgrounds switch the whole presentation to light text. Bundle
-    // resources are missing under `swift test`, so read the repo copy.
-    let photo = URL(fileURLWithPath: #filePath)
-        .deletingLastPathComponent()
-        .deletingLastPathComponent()
-        .deletingLastPathComponent()
-        .appendingPathComponent("Resources/Backgrounds/lake.jpg")
-    if FileManager.default.fileExists(atPath: photo.path) {
-        var settings = AppSettings.default
-        settings.backgroundMode = .fixed
-        let size = CGSize(width: 1_728, height: 1_117)
-        let view = ZStack {
-            OverlayBackground(settings: settings, backgroundPath: photo.path)
-            BreakPresentation(
-                eyebrow: "站立休息",
-                time: "04:12",
-                progress: 0.84,
-                content: BreakContent(text: "站起来走一走"),
-                settings: settings,
-                hasBackgroundImage: true,
-                reminderMessage: nil,
-                snoozeAction: {},
-                secondaryTitle: "跳过",
-                secondaryAction: {}
-            )
-        }
-        .frame(width: size.width, height: size.height)
-
-        let image = try renderAppKitSnapshot(view, size: size)
-        #expect(image.size == size)
-
-        if let outputDirectory {
-            try writePNG(
-                image,
-                to: URL(fileURLWithPath: outputDirectory).appendingPathComponent("photo-background.png")
-            )
+            if let outputDirectory {
+                let output = URL(fileURLWithPath: outputDirectory)
+                    .appendingPathComponent("\(display.name)-\(page.name).png")
+                try writePNG(image, to: output)
+            }
         }
     }
 }
@@ -659,7 +642,6 @@ import Testing
     disabledPlans.strengthenSkipReminders = false
 
     var mixedAppearance = AppSettings.default
-    mixedAppearance.backgroundMode = .none
     mixedAppearance.showOnAllDisplays = true
     mixedAppearance.showSkipButton = false
     mixedAppearance.fadeInOverlay = true
@@ -762,7 +744,6 @@ import Testing
 @MainActor
 @Test func settingsPagesStayInsideTheNarrowestWindow() throws {
     var rich = AppSettings.default
-    rich.backgroundMode = .fixed
     rich.pauseWhenIdle = true
     rich.eyeContents = [
         BreakContent(text: "看看二十英尺外的东西，慢慢眨几次眼睛，让睫状肌彻底放松下来再回来"),
@@ -932,12 +913,10 @@ private func edgeStripIsUniform(_ bitmap: NSBitmapImageRep, leading: Bool) -> Bo
     #expect(engine.snapshot.deadline == start.addingTimeInterval(20 * 60))
 }
 
-@Test func defaultPresentationUsesCalmLightIntegratedLayout() {
+@Test func defaultPresentationFadesAndPointsTheEyesOutside() {
     let settings = AppSettings.default
 
-    #expect(settings.backgroundMode == .none)
-    #expect(settings.resolvedBackgroundPath() == nil)
-    #expect(settings.overlayLayout == .minimal)
+    #expect(settings.eyeContents.map(\.text) == ["看向窗外，或房间里最远的地方"])
     #expect(settings.fadeInOverlay)
     #expect(settings.strengthenSkipReminders)
 }
@@ -976,12 +955,32 @@ private func edgeStripIsUniform(_ bitmap: NSBitmapImageRep, leading: Bool) -> Bo
     #expect(restored.awayStartedAt == Date(timeIntervalSince1970: 302_000))
 }
 
-@Test func legacyExplicitBackgroundSelectionRemainsFixed() {
-    var settings = AppSettings.default
-    settings.selectedBackgroundID = BuiltInBackground.lake.rawValue
+/// Builds before the redesign saved background, style and scale settings and
+/// image paths on content; those keys are now ignored instead of failing.
+@Test func settingsWithRemovedAppearanceKeysStillDecode() throws {
+    let encoded = try JSONEncoder().encode(AppSettings.default)
+    var object = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+    object["overlayOpacity"] = 0.8
+    object["overlayStyle"] = "dimmed"
+    object["overlayLayout"] = "card"
+    object["textScale"] = 1.2
+    object["imageScale"] = 0.9
+    object["backgroundModeValue"] = "fixed"
+    object["selectedBackgroundID"] = "lake"
+    object["customBackgroundPath"] = "/tmp/missing.jpg"
+    object["backgroundDimValue"] = 0.3
+    object["eyeContents"] = [[
+        "id": UUID().uuidString,
+        "text": "看看远处",
+        "imagePath": "/tmp/missing.png",
+        "isEnabled": true
+    ]]
+    let legacy = try JSONSerialization.data(withJSONObject: object)
 
-    #expect(settings.backgroundMode == .fixed)
-    #expect(settings.selectedBackground == .lake)
+    let decoded = try JSONDecoder().decode(AppSettings.self, from: legacy)
+
+    #expect(decoded.eyeContents.map(\.text) == ["看看远处"])
+    #expect(decoded.showCountdown)
 }
 
 @Test func countdownFormattingRoundsUpWithoutGoingNegative() {
@@ -1524,30 +1523,20 @@ private func edgeStripIsUniform(_ bitmap: NSBitmapImageRep, leading: Bool) -> Bo
         )
     }
 
-    var settings = AppSettings.default
     let size = CGSize(width: 1_728, height: 1_117)
     let waterPresets = HabitReminderConfig.defaultWaterPresets
-    settings.showCountdown = true
-    let waterActions = OverlayCupActionConfig(
-        prompt: "点常用水杯或直接在右侧输入毫升记账，按回车记默认水杯",
-        presets: waterPresets,
-        defaultPresetID: waterPresets[1].id,
-        unit: "ml",
-        onCommitAmount: { _ in }
-    )
     func renderWater(colorScheme: ColorScheme, name: String) throws -> NSImage {
-        let view = ZStack {
-            OverlayBackground(settings: settings, backgroundPath: nil, tone: .aqua)
-            BreakPresentation(
-                eyebrow: "喝水提醒", eyebrowIcon: "drop.fill", tone: .aqua,
-                time: nil, content: BreakContent(text: "喝几口温水，给身体补补水"),
-                settings: settings, hasBackgroundImage: false,
-                reminderMessage: "今日已喝 750 / 2000 ml",
-                goalProgress: (current: 750, goal: 2000), cupActions: waterActions,
-                snoozeTitle: "延后 10 分钟", snoozeAction: {},
-                secondaryTitle: "跳过", secondaryAction: {}
-            )
-        }
+        let view = WaterRestPage(
+            title: "喝水提醒",
+            message: "喝几口温水，给身体补补水",
+            total: 750,
+            goal: 2000,
+            unit: "ml",
+            presets: waterPresets,
+            defaultPresetID: waterPresets[1].id,
+            onCommit: { _ in },
+            actions: RestPageActions(snoozeTitle: "延后 10 分钟", snooze: {}, secondaryTitle: "跳过", secondary: {})
+        )
         .environment(\.colorScheme, colorScheme)
         .frame(width: size.width, height: size.height)
         let image = try renderAppKitSnapshot(view, size: size)
@@ -1561,18 +1550,16 @@ private func edgeStripIsUniform(_ bitmap: NSBitmapImageRep, leading: Bool) -> Bo
     _ = try renderWater(colorScheme: .light, name: "water-overlay-light.png")
     _ = try renderWater(colorScheme: .dark, name: "water-overlay-dark.png")
 
-    settings.overlayStyle = .softGradient
-    let eyeView = ZStack {
-        OverlayBackground(settings: settings, backgroundPath: nil, tone: .warm)
-        BreakPresentation(
-            eyebrow: "眼睛休息", eyebrowIcon: "eye", tone: .warm,
-            time: "00:20", content: BreakContent(text: "看看远处，让眼睛放松一下"),
-            settings: settings, hasBackgroundImage: false, reminderMessage: nil,
-            snoozeTitle: "延后 5 分钟", snoozeAction: {},
-            secondaryTitle: "跳过", secondaryAction: {}
-        )
-    }
-    .environment(\.colorScheme, .dark)
+    // The eye page is dark whatever the system appearance.
+    let eyeView = EyeRestPage(
+        message: "看向窗外，或房间里最远的地方",
+        remaining: 20,
+        total: 20,
+        showsCountdown: true,
+        endsWithSound: true,
+        actions: RestPageActions(snoozeTitle: "延后 5 分钟", snooze: {}, secondaryTitle: "跳过", secondary: {})
+    )
+    .environment(\.colorScheme, .light)
     .frame(width: size.width, height: size.height)
     let eyeImage = try renderAppKitSnapshot(eyeView, size: size)
     #expect(eyeImage.size == size)
@@ -1587,7 +1574,7 @@ private func edgeStripIsUniform(_ bitmap: NSBitmapImageRep, leading: Bool) -> Bo
     #expect(noticeImage.size == noticeSize)
 
     if let outputDirectory {
-        try writePNG(eyeImage, to: URL(fileURLWithPath: outputDirectory).appendingPathComponent("eye-overlay-dark.png"))
+        try writePNG(eyeImage, to: URL(fileURLWithPath: outputDirectory).appendingPathComponent("eye-overlay.png"))
         try writePNG(noticeImage, to: URL(fileURLWithPath: outputDirectory).appendingPathComponent("pre-break-notice.png"))
     }
 }
@@ -1821,29 +1808,20 @@ private final class RecordingDelegate: ScheduleEngineDelegate {
         HabitMeasurePreset(name: "水杯 \(index)", amount: 100 + index * 25)
     }
     let size = CGSize(width: 1_024, height: 768)
+    // A plain ground instead of the page background, so any card pushed
+    // past the screen edge shows up in the edge strips.
     let view = ZStack {
         Color.white
-        BreakPresentation(
-            eyebrow: "喝水提醒",
-            eyebrowIcon: "drop.fill",
-            tone: .aqua,
-            time: nil,
-            content: BreakContent(text: "喝几口温水，给身体补补水"),
-            settings: .default,
-            hasBackgroundImage: false,
-            reminderMessage: "今日已喝 750 / 2000 ml",
-            goalProgress: (current: 750, goal: 2000),
-            cupActions: OverlayCupActionConfig(
-                prompt: "点常用水杯或直接在右侧输入毫升记账，按回车记默认水杯",
-                presets: presets,
-                defaultPresetID: presets[1].id,
-                unit: "ml",
-                onCommitAmount: { _ in }
-            ),
-            snoozeTitle: "延后 10 分钟",
-            snoozeAction: {},
-            secondaryTitle: "跳过",
-            secondaryAction: {}
+        WaterRestContent(
+            title: "喝水提醒",
+            message: "喝几口温水，给身体补补水",
+            total: 750,
+            goal: 2000,
+            unit: "ml",
+            presets: presets,
+            defaultPresetID: presets[1].id,
+            onCommit: { _ in },
+            actions: RestPageActions(snoozeTitle: "延后 10 分钟", snooze: {}, secondaryTitle: "跳过", secondary: {})
         )
     }
     .environment(\.colorScheme, .light)
@@ -1854,6 +1832,11 @@ private final class RecordingDelegate: ScheduleEngineDelegate {
     #expect(image.size == size)
     #expect(edgeStripIsUniform(bitmap, leading: true))
     #expect(edgeStripIsUniform(bitmap, leading: false))
+
+    if let outputDirectory = ProcessInfo.processInfo.environment["RESTPILOT_VISUAL_OUTPUT_DIR"] {
+        try FileManager.default.createDirectory(atPath: outputDirectory, withIntermediateDirectories: true)
+        try writePNG(image, to: URL(fileURLWithPath: outputDirectory).appendingPathComponent("water-many-cups-narrow.png"))
+    }
 }
 
 private func writePNG(_ image: NSImage, to output: URL) throws {

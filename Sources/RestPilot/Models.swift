@@ -295,77 +295,7 @@ func formattedCountdown(_ interval: TimeInterval) -> String {
 struct BreakContent: Codable, Identifiable, Hashable, Sendable {
     var id = UUID()
     var text: String
-    var imagePath: String? = nil
     var isEnabled = true
-}
-
-enum OverlayStyle: String, Codable, CaseIterable, Identifiable, Sendable {
-    case frosted
-    case softGradient
-    case dimmed
-
-    var id: String { rawValue }
-    var displayName: String {
-        switch self {
-        case .frosted: return "桌面毛玻璃"
-        case .softGradient: return "柔和纯色"
-        case .dimmed: return "深色专注"
-        }
-    }
-}
-
-enum OverlayLayout: String, Codable, CaseIterable, Identifiable, Sendable {
-    case card
-    case minimal
-
-    var id: String { rawValue }
-    var displayName: String { self == .card ? "卡片" : "极简" }
-}
-
-enum BackgroundMode: String, Codable, CaseIterable, Identifiable, Sendable {
-    case none
-    case fixed
-    case random
-
-    var id: String { rawValue }
-    var displayName: String {
-        switch self {
-        case .none: return "柔和背景"
-        case .fixed: return "固定一张"
-        case .random: return "每次随机"
-        }
-    }
-}
-
-enum BuiltInBackground: String, CaseIterable, Identifiable, Sendable {
-    case ambient
-    case window
-    case mountains
-    case lake
-    case forest
-    case clouds
-    case interior
-
-    var id: String { rawValue }
-    var displayName: String {
-        switch self {
-        case .ambient: return "呼吸光场"
-        case .window: return "草甸溪流"
-        case .mountains: return "层叠山谷"
-        case .lake: return "柔光湖面"
-        case .forest: return "林间远眺"
-        case .clouds: return "海岸草坡"
-        case .interior: return "静谧河湾"
-        }
-    }
-
-    var resourcePath: String? {
-        Bundle.main.url(forResource: rawValue, withExtension: "jpg", subdirectory: "Backgrounds")?.path
-    }
-
-    var thumbnailPath: String? {
-        Bundle.main.url(forResource: rawValue, withExtension: "jpg", subdirectory: "BackgroundThumbnails")?.path
-    }
 }
 
 struct AppSettings: Codable, Equatable, Sendable {
@@ -387,14 +317,7 @@ struct AppSettings: Codable, Equatable, Sendable {
 
     var showSkipButton = true
     var showOnAllDisplays = true
-    var overlayOpacity = 0.72
-    var overlayStyle: OverlayStyle = .frosted
-    // Kept for decoding settings saved by older builds. The full-screen overlay
-    // now always uses the integrated layout.
-    var overlayLayout: OverlayLayout = .minimal
     var showCountdown = true
-    var textScale = 1.0
-    var imageScale = 1.0
     // Kept for backward-compatible decoding; content now rotates in card order.
     var contentOrderRandom = false
     // Optional storage keeps settings saved by older builds decodable. The key
@@ -402,16 +325,11 @@ struct AppSettings: Codable, Equatable, Sendable {
     var strengthenSkipRemindersValue: Bool? = nil
     // Optional storage keeps settings saved by older builds decodable.
     var showPreBreakNoticeValue: Bool? = nil
-    // Optional storage keeps settings saved by older builds decodable.
-    var backgroundModeValue: BackgroundMode? = nil
-    var selectedBackgroundID: String? = nil
-    var customBackgroundPath: String? = nil
-    var backgroundDimValue: Double? = nil
     // Optional storage keeps settings saved by older builds decodable while
     // supporting multiple independent habit reminders.
     var habitRemindersValue: [HabitReminderConfig]? = nil
 
-    var eyeContents = [BreakContent(text: "看看远处，让眼睛放松一下")]
+    var eyeContents = [BreakContent(text: "看向窗外，或房间里最远的地方")]
     var standContents = [
         BreakContent(text: "站起来走一走"),
         BreakContent(text: "伸展上半身，做几次深呼吸"),
@@ -463,47 +381,6 @@ struct AppSettings: Codable, Equatable, Sendable {
     var showPreBreakNotice: Bool {
         get { showPreBreakNoticeValue ?? true }
         set { showPreBreakNoticeValue = newValue }
-    }
-
-    var backgroundMode: BackgroundMode {
-        get {
-            if let backgroundModeValue { return backgroundModeValue }
-            return selectedBackgroundID == nil && customBackgroundPath == nil ? .none : .fixed
-        }
-        set { backgroundModeValue = newValue }
-    }
-
-    var selectedBackground: BuiltInBackground {
-        get { BuiltInBackground(rawValue: selectedBackgroundID ?? "") ?? .ambient }
-        set { selectedBackgroundID = newValue.rawValue }
-    }
-
-    var backgroundDim: Double {
-        get { backgroundDimValue ?? 0.10 }
-        set { backgroundDimValue = min(0.70, max(0, newValue)) }
-    }
-
-    func resolvedBackgroundPath(randomSource: () -> BuiltInBackground = {
-        BuiltInBackground.allCases.randomElement() ?? .mountains
-    }) -> String? {
-        switch backgroundMode {
-        case .none:
-            return nil
-        case .fixed:
-            if selectedBackgroundID == "custom",
-               let customBackgroundPath,
-               FileManager.default.fileExists(atPath: customBackgroundPath) {
-                return customBackgroundPath
-            }
-            return selectedBackground.resourcePath
-        case .random:
-            var paths = BuiltInBackground.allCases.compactMap(\.resourcePath)
-            if let customBackgroundPath,
-               FileManager.default.fileExists(atPath: customBackgroundPath) {
-                paths.append(customBackgroundPath)
-            }
-            return paths.randomElement() ?? randomSource().resourcePath
-        }
     }
 
     func duration(for kind: BreakKind) -> TimeInterval {
