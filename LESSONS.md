@@ -13,7 +13,7 @@
 - **Seen**：1
 
 ## L3. 全屏动态选项列表必须具备横向溢出保护
-- **规则**：用户可任意增删的选项列表（如自定义水杯）在全屏界面展示时，禁止使用无保护的单行 `HStack`，须用 `ViewThatFits` + 横向 `ScrollView`（或折行）并在窄屏（1024pt）下加布局边界测试守卫。
-- **原因**：默认 3 项在 1728pt 屏上正常会掩盖 10+ 项在 1024pt 屏上的左右裁切。
-- **证据**：2026-12-01 `feat/experience-redesign` 异构 Review 发现，`manyWaterCupsStayWithinNarrowDisplayBounds` 回归守卫。
-- **Seen**：1
+- **规则**：用户可任意增删的选项列表（如自定义水杯）在全屏界面展示时，禁止使用无保护的单行 `HStack`，须有横向 `ScrollView`（或折行）兜底，并在窄屏（1024pt）下加布局边界测试守卫。项宽固定时，直接用"项数 × 项宽 + 间距"与容器宽度比较来决定是否滚动，不用 `ViewThatFits`；只有项宽由内容决定时才用 `ViewThatFits`。
+- **原因**：默认 3 项在 1728pt 屏上正常会掩盖 10+ 项在 1024pt 屏上的左右裁切。`ViewThatFits` 在整行宽度恰好等于容器宽度时会因亚像素取整误判为放不下，退到滚动视图，把最后一项截掉一截。
+- **证据**：2026-12-01 `feat/experience-redesign` 异构 Review 发现，`manyWaterCupsStayWithinNarrowDisplayBounds` 回归守卫；2026-12-07 `feat/rest-overlay-redesign` 喝水页 3 张卡片恰好填满 46u 面板时第 3 张被截，改为宽度直接比较后修复。
+- **Seen**：2
